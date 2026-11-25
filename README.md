@@ -1,10 +1,8 @@
 # on-harness
 
-A local-first AI coding agent with a Flet desktop app. The model reads and
-edits workspace files, runs shell commands, and streams reasoning and tool
-results back to the UI.
-
-> Learning/demo project — not a production security sandbox.
+An AI coding-agent harness written from scratch in Python as a learning
+project, with a Flet desktop app. Currently requires an OpenAI-compatible
+API.
 
 ## Install & Run
 
