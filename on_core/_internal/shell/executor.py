@@ -347,7 +347,7 @@ def make_shell_backend(workspace: Path, mode: str) -> ShellBackend:
             executor=SeatbeltShellExecutor(workspace),
             sandboxed=True,
             status=(
-                "seatbelt (writes: workspace, temp; sensitive reads denied)"
+                "seatbelt (writes: workspace, temp; sensitive reads/writes denied)"
             ),
         )
 

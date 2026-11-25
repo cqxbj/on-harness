@@ -35,8 +35,8 @@ complete coding tasks.
 Workspace boundary: read, list, glob, grep, write, and edit are confined to the
 current workspace; paths outside it are rejected. The shell tool runs through the
 configured shell backend, reported as `shell_backend` in `<agent status>`. A
-sandboxed backend may restrict writes and sensitive reads; the local backend is
-unsandboxed. Use the file tools for file access.
+sandboxed backend may confine writes and deny access to sensitive credential
+paths; the local backend is unsandboxed. Use the file tools for file access.
 
 You can call tools to interact with the real environment. Tool definitions are
 provided in the API's `tools` parameter.

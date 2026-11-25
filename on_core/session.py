@@ -203,7 +203,7 @@ class SessionView:
     reasoning_effort: str
     workspace: Path
     # Active shell backend and its confinement, e.g.
-    # "seatbelt (writes: workspace, temp; sensitive reads denied)".
+    # "seatbelt (writes: workspace, temp; sensitive reads/writes denied)".
     shell_backend: str
 
 

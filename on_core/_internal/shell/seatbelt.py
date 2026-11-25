@@ -20,10 +20,11 @@ Implementation flow
 What the profile enforces
 -------------------------
 - Writes are allowed only under the workspace, the temp root,
-  ``/private/tmp``, ``/dev/null``, and the ``/dev/fd`` entries; everything
-  else is denied at the syscall level.
-- Reads are allowed by default except the credential paths returned by
-  ``default_sensitive_paths()``.
+  ``/private/tmp``, ``/dev/null``, and the ``/dev/fd`` entries, and never to
+  sensitive paths; everything else is denied at the syscall level.
+- Reads and writes are denied for the credential paths returned by
+  ``default_sensitive_paths()``. The denies come last, so they hold even when
+  a sensitive path sits inside the workspace.
 - Network access is allowed unless ``allow_network=False``.
 
 This is a convenience boundary for a local coding agent, not a full sandbox:
@@ -53,7 +54,7 @@ _MACOS_TMP = Path("/private/tmp")
 
 
 def default_sensitive_paths() -> tuple[Path, ...]:
-    """Credential locations the sandbox refuses to read.
+    """Credential locations the sandbox refuses to read or write.
 
     Only ``config.json`` itself is denied, not the whole config directory:
     user-level skills live under ``<config dir>/skills`` and their bundled
@@ -87,7 +88,8 @@ def _build_profile(sensitive_count: int, allow_network: bool) -> str:
     2. deny every filesystem write;
     3. re-allow writes under the workspace and temp roots, plus the
        character devices shells and git open for writing;
-    4. deny reads of sensitive paths *after* the broad allow;
+    4. deny reads and writes of sensitive paths *after* the broad allow, so
+       they stay protected even when they sit inside the workspace;
     5. optionally deny network last.
 
     Only the *number* of sensitive paths is baked into the text; the actual
@@ -115,8 +117,10 @@ def _build_profile(sensitive_count: int, allow_network: bool) -> str:
         '  (subpath "/dev/fd"))',
     ]
     if sensitive_count:
-        # No later read-allow follows, so this deny wins over ``allow default``.
-        lines.append("(deny file-read*")
+        # No later allow follows, so this deny wins over ``allow default`` and
+        # over the workspace write allowance above: a sensitive path inside
+        # the workspace (workspace=home) stays read- and write-denied.
+        lines.append("(deny file-read* file-write*")
         for index in range(sensitive_count):
             lines.append(f'  (subpath (param "SENSITIVE_{index}"))')
         lines.append(")")
