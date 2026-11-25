@@ -202,6 +202,13 @@ class SeatbeltShellExecutor:
         env = await shell_environment()
         env.update(
             {
+                # Pin the child's temp dir to the writable TEMP root. A login
+                # shell may export TMPDIR elsewhere (e.g. $HOME/mytmp), which
+                # the profile denies, so mktemp/tempfile would hit EPERM
+                # (BUG-010). TMP/TEMP cover tools that read those instead.
+                "TMPDIR": str(self._temp_root),
+                "TMP": str(self._temp_root),
+                "TEMP": str(self._temp_root),
                 # XDG_CACHE_HOME covers many Unix tools.
                 "XDG_CACHE_HOME": cache,
                 "PIP_CACHE_DIR": f"{cache}/pip",
@@ -227,7 +234,7 @@ class SeatbeltShellExecutor:
         # These indices line up with the SENSITIVE_N rules in _build_profile().
         for index, path in enumerate(self._sensitive_paths):
             argv.extend(["-D", f"SENSITIVE_{index}={path}"])
-        argv.extend(["-p", self._profile, *_shell_argv(command)])
+        argv.extend(["-p", self._profile, *_shell_argv(command, env)])
 
         # ---- 3. Spawn ----
         # create_subprocess_exec (not create_subprocess_shell) keeps

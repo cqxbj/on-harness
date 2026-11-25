@@ -193,17 +193,41 @@ async def _wait_for_process(
 # The project deliberately executes commands with bash only. There is no
 # /bin/sh or zsh fallback: if bash is missing, failing loudly is safer than
 # silently changing shell semantics.
-_POSIX_SHELL: str | None = next(
-    (
-        candidate
-        for candidate in ("/bin/bash", shutil.which("bash"))
-        if candidate and Path(candidate).is_file()
-    ),
-    None,
-)
+#
+# bash is resolved lazily on the first command, not at import: the login-shell
+# environment snapshot (which may add the directory holding bash to PATH) is
+# only ready once a session starts. The result is cached for the process
+# because the snapshot PATH is fixed (BUG-009).
+_FIXED_BASH = Path("/bin/bash")
+_resolved_bash: str | None = None
 
 
-def _shell_argv(command: str) -> tuple[str, ...]:
+def _resolve_bash(env: dict[str, str]) -> str:
+    """Return the bash executable, resolving once from the snapshot PATH.
+
+    ``/bin/bash`` wins when present (macOS and most Linux), so those systems
+    never depend on PATH. Otherwise bash is searched in the snapshot's PATH,
+    which covers setups where bash lives only in a login-profile directory
+    (NixOS, FreeBSD). The first successful resolution is cached; a failure
+    raises and is not cached, so a later call can retry.
+    """
+    global _resolved_bash
+    if _resolved_bash is not None:
+        return _resolved_bash
+    if _FIXED_BASH.is_file():
+        _resolved_bash = str(_FIXED_BASH)
+        return _resolved_bash
+    found = shutil.which("bash", path=env.get("PATH"))
+    if found is None:
+        raise RuntimeError(
+            "bash is required for shell commands but was not found; "
+            "install bash or add it to PATH"
+        )
+    _resolved_bash = found
+    return found
+
+
+def _shell_argv(command: str, env: dict[str, str]) -> tuple[str, ...]:
     """Argv for one command in a non-interactive bash process.
 
     ``-c`` runs one command and exits. We intentionally do not use ``-i`` or
@@ -211,16 +235,11 @@ def _shell_argv(command: str) -> tuple[str, ...]:
     functions, plugins, and other personal setup for every command. Commands
     stay predictable and the app stays simple.
 
-    The command environment is supplied separately by ``shell_environment()``,
-    which snapshots the user's login shell once when the app starts. ``bash``
-    itself still does not read rc files or expand aliases.
+    ``env`` is the cached login-shell snapshot from ``shell_environment()``;
+    its PATH is used to locate bash. ``bash`` itself still does not read rc
+    files or expand aliases.
     """
-    if _POSIX_SHELL is None:
-        raise RuntimeError(
-            "bash is required for shell commands but was not found; "
-            "install bash or add it to PATH"
-        )
-    return (_POSIX_SHELL, "-c", command)
+    return (_resolve_bash(env), "-c", command)
 
 
 # ===========================================================================
@@ -259,7 +278,7 @@ class LocalShellExecutor:
             proc = await asyncio.create_subprocess_shell(command, **kwargs)
         else:
             proc = await asyncio.create_subprocess_exec(
-                *_shell_argv(command), **kwargs
+                *_shell_argv(command, env), **kwargs
             )
         return await _wait_for_process(proc, timeout_s)
 
