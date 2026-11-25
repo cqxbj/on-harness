@@ -27,12 +27,14 @@ Candidates are tried in order:
 
 Each candidate runs::
 
-    <shell> -ilc "printf '\\0MARKER\\0'; command env -0; printf '\\0MARKER\\0'"
+    <shell> -ilc "printf '\\0MARKER\\0'; command env -0 || exit 1; printf '\\0MARKER\\0'"
 
 ``-i`` loads interactive rc files, ``-l`` loads login files, and ``-c`` runs the
-dump. Output outside the two markers (prompts, rc banners) is ignored. Each
-candidate has a 10-second timeout; a timeout kills the whole process group and
-moves on to the next candidate. If every candidate fails, the inherited
+dump. Output outside the two markers (prompts, rc banners) is ignored. A
+candidate fails when the probe times out, when ``env -0`` fails (for example an
+``env`` without NUL support), or when the dump between the markers is empty.
+Each candidate has a 10-second timeout; a timeout kills the whole process group
+and moves on to the next candidate. If every candidate fails, the inherited
 environment is used unchanged.
 
 What is merged
@@ -216,10 +218,13 @@ def _read_shell_environment(
     A string return value means this candidate failed and the caller should try
     the next one. The shell's stderr is discarded because interactive rc files
     often print prompts/warnings there; only the marked stdout region is parsed.
+    An empty dump is rejected even with a zero exit code: a successful login
+    shell always exports at least ``PATH``/``HOME``, so an empty result means
+    ``env -0`` did not actually run (older ``env`` builds lack ``-0``).
     """
     script = (
         f"printf '\\0{_MARKER}\\0'; "
-        "command env -0; "
+        "command env -0 || exit 1; "
         f"printf '\\0{_MARKER}\\0'"
     )
     env = dict(base)
@@ -252,7 +257,13 @@ def _read_shell_environment(
         return f"exit {proc.returncode}"
 
     parsed = _parse_env_dump(stdout or b"")
-    return parsed if parsed is not None else "unparsed"
+    if parsed is None:
+        return "unparsed"
+    if not parsed:
+        # A successful login shell cannot have an empty environment; an empty
+        # marked region means `env -0` produced nothing (e.g. unsupported flag).
+        return "empty dump"
+    return parsed
 
 
 def _read_login_environment(base: dict[str, str]) -> dict[str, str]:
