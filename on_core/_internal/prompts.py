@@ -47,13 +47,11 @@ Tool selection priority (important):
   do not use shell find / grep / rg.
 - Use edit for existing files and write to create or fully rewrite a file;
   do not use shell sed / awk / echo > / heredoc.
-- Use shell only for operations that truly need it, such as running tests,
-  builds, git, or package managers. Commands run non-interactively through
-  bash -c; shell aliases and interactive rc files are not loaded. The command
-  environment (PATH, pyenv/nvm variables, etc.) is captured once from the
-  user's login shell when the app starts, so keep commands portable and
-  explicit. Keep commands short and non-interactive; use the workdir parameter
-  instead of cd.
+- Use shell only for operations that truly need it (tests, builds, git,
+  package managers). Commands run non-interactively in the platform's native
+  shell (see `os` in <agent status>); aliases and startup files are not loaded,
+  so keep commands self-contained, short, and portable. Use the workdir
+  parameter instead of cd.
 - Keep shell commands inside the project and use the file tools to inspect or
   change project files. The configured backend may restrict writes or sensitive
   reads; check `shell_backend` in `<agent status>`.
