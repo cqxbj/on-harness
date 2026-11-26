@@ -1,38 +1,37 @@
 """Skill discovery and parsing.
 
 A skill is a directory containing ``SKILL.md`` with YAML frontmatter
-(``name`` and ``description``) followed by Markdown instructions. Discovery
-only advertises each skill's metadata; the body is loaded by the ``skill``
-tool in ``tools.py`` when the model calls it. Prompt index rendering lives in
-``prompts.py``.
+(``name`` and ``description``) followed by Markdown instructions. The module
+has two consumers:
+
+- Prompt discovery (``discover_prompt_skills``) runs once at session startup
+  and contributes each skill's metadata to the system prompt index.
+- The ``skill`` tool in ``tools.py`` loads one body on demand through
+  ``skill_body_from_markdown``.
+
+Both consumers share the root resolution and frontmatter parsing sections
+below. Prompt index rendering lives in ``prompts.py``.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 import yaml
 
 logger = logging.getLogger(__name__)
 
+
+# ---- shared: paths and roots ----------------------------------------------
+# Used by both the startup index and the `skill` tool.
+
 SKILL_FILENAME = "SKILL.md"
-# Frontmatter is metadata, not content. Cap the raw block so a huge header
-# cannot slow startup; YAML aliases can still expand, so project skills remain
-# trusted input.
-FRONTMATTER_MAX_CHARS = 64_000
-SKILL_NAME_MAX_CHARS = 64
 SKILL_SCOPE_USER = "user"
 SKILL_SCOPE_PROJECT = "project"
 PROJECT_SKILLS_PATH = Path(".on-harness") / "skills"
-
-
-def project_skills_dir(workspace: Path) -> Path:
-    """Return the project-level skills directory for a workspace."""
-    return Path(workspace).expanduser() / PROJECT_SKILLS_PATH
 
 
 def skill_roots(
@@ -51,7 +50,7 @@ def skill_roots(
         (Path(user_skills_dir).expanduser(), SKILL_SCOPE_USER)
     ]
     try:
-        project_root = project_skills_dir(workspace).resolve()
+        project_root = (workspace / PROJECT_SKILLS_PATH).resolve()
     except OSError:
         return roots
     if project_root.is_relative_to(workspace):
@@ -59,26 +58,18 @@ def skill_roots(
     return roots
 
 
-def _resolved_within(path: Path, root: Path) -> Path | None:
-    """Resolve a candidate path, returning it only when it stays inside root."""
-    try:
-        resolved = path.resolve()
-    except OSError:
-        return None
-    return resolved if resolved.is_relative_to(root) else None
+# ---- shared: frontmatter parsing ------------------------------------------
+# Both consumers validate through these helpers. A file that fails here is
+# skipped during discovery and reported as a tool error when loaded.
 
+# Frontmatter is metadata, not content. Cap the raw block so a huge header
+# cannot slow startup; YAML aliases can still expand, so project skills remain
+# trusted input.
+FRONTMATTER_MAX_CHARS = 64_000
+SKILL_NAME_MAX_CHARS = 64
 _SKILL_NAME_RE = re.compile(
     rf"^[A-Za-z0-9][A-Za-z0-9._-]{{0,{SKILL_NAME_MAX_CHARS - 1}}}$"
 )
-
-
-@dataclass(frozen=True)
-class SkillMeta:
-    """Metadata injected into the system prompt."""
-
-    name: str
-    description: str
-    scope: str = "unknown"
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -146,39 +137,32 @@ def validate_skill_fields(
         raise ValueError("skill body must not be empty")
 
 
-def skill_meta_from_markdown(text: str, directory: Path) -> SkillMeta:
-    """Parse and validate one SKILL.md's frontmatter."""
-    fields, body = _split_frontmatter(text)
-    validate_skill_fields(fields, body, directory)
-    return SkillMeta(
-        name=fields["name"].strip(),
-        # The index is one line per skill, so fold block scalars here.
-        description=" ".join(fields["description"].split()),
-    )
+# ---- prompt discovery -----------------------------------------------------
+# SessionRuntime calls discover_prompt_skills() once; prompts.py renders the
+# returned SkillMeta entries into the system prompt index.
+
+@dataclass(frozen=True)
+class SkillMeta:
+    """Metadata injected into the system prompt."""
+
+    name: str
+    description: str
+    scope: str = "unknown"
 
 
-def skill_body_from_markdown(text: str, directory: Path) -> str:
-    """Parse, validate, and return the Markdown body after the frontmatter."""
-    fields, body = _split_frontmatter(text)
-    validate_skill_fields(fields, body, directory)
-    return body
-
-
-def discover_skills(
-    roots: Sequence[Path],
-    scopes: Sequence[str] | None = None,
+def discover_prompt_skills(
+    workspace: Path,
+    user_skills_dir: Path,
 ) -> list[SkillMeta]:
-    """Discover skills from roots ordered from lowest to highest priority.
+    """Discover user and project skills for the system prompt index.
 
-    ``scopes``, when provided, labels each root and must align with ``roots``.
+    Roots are scanned low to high priority, so project skills override user
+    skills with the same name. Missing, hidden, and invalid entries are
+    skipped.
     """
-    if scopes is not None and len(scopes) != len(roots):
-        raise ValueError("scopes must match roots")
-
     skills: dict[str, SkillMeta] = {}
 
-    # Callers pass roots low-to-high: each later root overrides earlier names.
-    for index, raw_root in enumerate(roots):
+    for raw_root, scope in skill_roots(workspace, user_skills_dir):
         root = Path(raw_root).expanduser()
         try:
             root = root.resolve()
@@ -198,34 +182,44 @@ def discover_skills(
             if entry.is_symlink() or not entry.is_dir():
                 continue
 
-            skill_md_path = _resolved_within(entry / SKILL_FILENAME, root)
-            if skill_md_path is None or not skill_md_path.is_file():
+            # Resolve through symlinks before checking containment: a link
+            # inside the root must not point at a SKILL.md outside it. An
+            # unresolvable path is treated like a missing one.
+            try:
+                skill_md_path = (entry / SKILL_FILENAME).resolve()
+            except OSError:
+                continue
+            if not skill_md_path.is_relative_to(root):
+                continue
+            if not skill_md_path.is_file():
                 continue
 
             try:
                 text = skill_md_path.read_text(encoding="utf-8")
-                skill = skill_meta_from_markdown(text, entry)
+                fields, body = _split_frontmatter(text)
+                validate_skill_fields(fields, body, entry)
+                skill = SkillMeta(
+                    name=fields["name"].strip(),
+                    # The index is one line per skill, so fold block scalars.
+                    description=" ".join(fields["description"].split()),
+                    scope=scope,
+                )
             except (OSError, UnicodeError, ValueError) as exc:
                 logger.warning("skill %s skipped: %s", skill_md_path, exc)
                 continue
 
-            if scopes is not None:
-                skill = replace(skill, scope=scopes[index])
-
-            # Roots are ordered low to high priority, so later definitions
-            # intentionally replace earlier ones with the same name.
+            # Later roots intentionally replace earlier definitions.
             skills[skill.name] = skill
 
     return [skills[name] for name in sorted(skills)]
 
 
-def discover_prompt_skills(
-    workspace: Path,
-    user_skills_dir: Path,
-) -> list[SkillMeta]:
-    """Discover user and project skills for the system prompt index."""
-    roots = skill_roots(workspace, user_skills_dir)
-    return discover_skills(
-        [root for root, _scope in roots],
-        scopes=[scope for _root, scope in roots],
-    )
+# ---- skill tool: body load ------------------------------------------------
+# The `skill` tool re-reads SKILL.md on each call instead of reusing the
+# startup index, so the body always reflects the file on disk.
+
+def skill_body_from_markdown(text: str, directory: Path) -> str:
+    """Parse, validate, and return the Markdown body after the frontmatter."""
+    fields, body = _split_frontmatter(text)
+    validate_skill_fields(fields, body, directory)
+    return body
