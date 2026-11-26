@@ -24,7 +24,9 @@ _SKILLS_INDEX_HEADER = """\
 
 Available skills are listed below with their scope and description. When a task
 matches one, call the `skill` tool with its name to load the full instructions
-before acting.
+before acting. Loading a skill also returns a bounded structure of its bundled
+files. Read a bundled file with the `skill` tool's `file` argument; run scripts
+with the shell tool (build mode only).
 
 """
 

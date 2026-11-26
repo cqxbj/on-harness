@@ -7,7 +7,8 @@ has two consumers:
 - Prompt discovery (``discover_prompt_skills``) runs once at session startup
   and contributes each skill's metadata to the system prompt index.
 - The ``skill`` tool in ``tools.py`` loads one body on demand through
-  ``skill_body_from_markdown``.
+  ``skill_body_from_markdown``, lists bundled files through
+  ``skill_structure``, and reads them through the same tool.
 
 Both consumers share the root resolution and frontmatter parsing sections
 below. Prompt index rendering lives in ``prompts.py``.
@@ -58,6 +59,93 @@ def skill_roots(
     return roots
 
 
+# ---- skill tool: bundled-file structure -----------------------------------
+# Shown only when a skill is loaded, so it stays out of the per-turn prompt.
+# Keep the listing bounded in case a skill directory is unexpectedly large.
+
+SKILL_STRUCTURE_MAX_ENTRIES = 100
+SKILL_STRUCTURE_MAX_DEPTH = 4
+SKILL_STRUCTURE_IGNORED_DIRS = frozenset(
+    {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"}
+)
+
+
+@dataclass(frozen=True)
+class SkillStructure:
+    """Bounded listing of a skill's bundled paths.
+
+    ``truncated`` means the entry quota was reached with more content possibly
+    left. ``depth_truncated`` means a directory at the depth limit was listed
+    but not expanded.
+    """
+
+    entries: tuple[str, ...]
+    truncated: bool = False
+    depth_truncated: bool = False
+
+
+def skill_structure(directory: Path) -> SkillStructure:
+    """Return a bounded, deterministic listing of paths inside a skill.
+
+    Directories end with ``/``. ``SKILL.md`` is omitted because its body is
+    returned by the skill tool. Hidden entries, symlinks, and common
+    dependency/cache directories are skipped.
+    """
+    base = Path(directory).resolve()
+    entries: list[str] = []
+    queue: list[tuple[Path, str, int]] = [(base, "", 0)]
+    depth_truncated = False
+
+    while queue:
+        current, prefix, depth = queue.pop(0)
+        try:
+            children = sorted(
+                current.iterdir(),
+                key=lambda child: (child.is_file(), child.name),
+            )
+        except OSError:
+            continue
+
+        for index, child in enumerate(children):
+            if child.name.startswith(".") or child.name in SKILL_STRUCTURE_IGNORED_DIRS:
+                continue
+            if child.is_symlink():
+                continue
+
+            relative = f"{prefix}{child.name}"
+            if child.is_dir():
+                entries.append(f"{relative}/")
+                if depth + 1 < SKILL_STRUCTURE_MAX_DEPTH:
+                    queue.append((child, f"{relative}/", depth + 1))
+                else:
+                    depth_truncated = True
+            elif child.is_file() and child.name != SKILL_FILENAME:
+                entries.append(relative)
+
+            if len(entries) >= SKILL_STRUCTURE_MAX_ENTRIES:
+                # Check the unvisited children for another entry so an exact
+                # quota is not reported as truncated. Queued directories are
+                # assumed to have content; an empty one can only over-report.
+                more_visible = any(
+                    not candidate.name.startswith(".")
+                    and candidate.name not in SKILL_STRUCTURE_IGNORED_DIRS
+                    and not candidate.is_symlink()
+                    and (
+                        candidate.is_dir()
+                        or (
+                            candidate.is_file()
+                            and candidate.name != SKILL_FILENAME
+                        )
+                    )
+                    for candidate in children[index + 1 :]
+                )
+                return SkillStructure(
+                    tuple(entries), more_visible or bool(queue), depth_truncated
+                )
+
+    return SkillStructure(tuple(entries), False, depth_truncated)
+
+
 # ---- shared: frontmatter parsing ------------------------------------------
 # Both consumers validate through these helpers. A file that fails here is
 # skipped during discovery and reported as a tool error when loaded.
@@ -72,8 +160,8 @@ _SKILL_NAME_RE = re.compile(
 )
 
 
-def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """Split SKILL.md into YAML frontmatter fields and Markdown body."""
+def _split_frontmatter(text: str) -> tuple[dict[str, str], str, int]:
+    """Split SKILL.md into fields, body, and the body's 1-based start line."""
     text = text.removeprefix("\ufeff")
     lines = text.splitlines()
     if not lines or lines[0].rstrip() != "---":
@@ -110,8 +198,13 @@ def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
         str(key): value for key, value in data.items() if isinstance(value, str)
     }
 
+    # The body is stripped, so point at the first non-blank line after the
+    # closing delimiter; a continuation offset can then index the raw file.
+    body_start = closing + 1
+    while body_start < len(lines) and not lines[body_start].strip():
+        body_start += 1
     body = "\n".join(lines[closing + 1 :]).strip()
-    return fields, body
+    return fields, body, body_start + 1
 
 
 def validate_skill_fields(
@@ -196,7 +289,7 @@ def discover_prompt_skills(
 
             try:
                 text = skill_md_path.read_text(encoding="utf-8")
-                fields, body = _split_frontmatter(text)
+                fields, body, _body_line = _split_frontmatter(text)
                 validate_skill_fields(fields, body, entry)
                 skill = SkillMeta(
                     name=fields["name"].strip(),
@@ -218,8 +311,12 @@ def discover_prompt_skills(
 # The `skill` tool re-reads SKILL.md on each call instead of reusing the
 # startup index, so the body always reflects the file on disk.
 
-def skill_body_from_markdown(text: str, directory: Path) -> str:
-    """Parse, validate, and return the Markdown body after the frontmatter."""
-    fields, body = _split_frontmatter(text)
+def skill_body_from_markdown(text: str, directory: Path) -> tuple[str, int]:
+    """Parse and validate, returning the Markdown body and its start line.
+
+    The line is 1-based and indexes ``text``, so a paginated caller can point
+    a continuation offset at the body inside the original file.
+    """
+    fields, body, body_line = _split_frontmatter(text)
     validate_skill_fields(fields, body, directory)
-    return body
+    return body, body_line
