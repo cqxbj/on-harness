@@ -1,2 +1,3 @@
 openai==2.44.0
 flet[desktop]==1.1.3
+PyYAML==6.0.3
