@@ -131,7 +131,11 @@ from ._internal.context import (
 )
 from ._internal.hook import HookDispatcher, HookEvent
 from ._internal.llm import LLMClient
-from ._internal.permissions import decide
+from ._internal.permissions import (
+    check_tool_paths,
+    decide,
+    outside_path_decision,
+)
 from ._internal.prompts import (
     COMPACTION_PROMPT,
     EXPLORE_SUBAGENT_SYSTEM_PROMPT,
@@ -483,14 +487,32 @@ class SessionRuntime:
     # ------------------------------------------------------------------
 
     def _register_hooks(self) -> None:
-        """Register the built-in pre_tool_use policy steps."""
+        """Register the built-in pre_tool_use policy steps.
+
+        Path confinement is a hard-deny step ordered before approval, so a
+        confirmation or future allow rule cannot bypass it. It is registered
+        on every session, including subagent children.
+        """
         self.hooks.on(HookEvent.PRE_TOOL_USE, self._check_tool_exists)
+        self.hooks.on(HookEvent.PRE_TOOL_USE, self._check_tool_paths)
         self.hooks.on(HookEvent.PRE_TOOL_USE, self._check_permissions)
 
     def _check_tool_exists(self, name: str, *_args: object) -> str | None:
         if self._tool_manager.get(name) is None:
             return f"Error: unknown tool {name}"
         return None
+
+    def _check_tool_paths(
+        self,
+        name: str,
+        tool_args: dict[str, object],
+        *_args: object,
+    ) -> str | None:
+        return check_tool_paths(
+            name,
+            tool_args,
+            workspace=self._tool_manager.workspace,
+        )
 
     async def _check_permissions(
         self,
@@ -510,6 +532,16 @@ class SessionRuntime:
                     "Switch to build to make changes."
                 )
             return f"Error: tool '{name}' denied: {reason}"
+        outside = outside_path_decision(
+            name,
+            tool_args,
+            self._tool_manager.workspace,
+        )
+        if outside is ToolPermission.DENY:
+            return f"Error: tool '{name}' denied: target outside the workspace"
+        if outside is ToolPermission.CONFIRM:
+            decision = ToolPermission.CONFIRM
+            reason = "write target outside the workspace"
         if decision is ToolPermission.CONFIRM:
             if self._ui_bridge is None:
                 return "Error: session UI bridge is not bound."

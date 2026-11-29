@@ -5,7 +5,8 @@ the module-level `Tool` constant that names it, describes it to the model, and
 points at the function. `default_tools()` is only the ordered collection of those
 constants.
 
-read / write / edit / shell / list / glob / grep.
+read / write / edit / shell / glob / grep. ``read`` handles both files and
+non-recursive directory listings.
 Names, parameters, and output style follow OpenCode's core tool set.
 """
 
@@ -43,7 +44,6 @@ READ_MAX_LINE_CHARS = 2_000  # truncate long lines in read to protect context
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
 GREP_MAX_LINE_CHARS = 300  # truncate long grep previews
 GLOB_DEFAULT_LIMIT = 100  # default max files returned by glob
-LIST_MAX_ENTRIES = 500  # max directory entries listed by list
 
 
 @dataclass
@@ -72,41 +72,19 @@ class SubagentRunner(Protocol):
     ) -> Awaitable[str]: ...
 
 
-def _resolve(path: str, workspace: Path) -> Path:
-    """Resolve a path inside the workspace; reject escapes.
+def _absolute(path: str) -> Path:
+    """Return an absolute path; tools never join paths against a root.
 
-    This is a hand-slip guard, not a security boundary.
+    The session's pre_tool_use path policy normalizes arguments before the tool
+    runs. A relative value here means that step did not run, so fail loudly
+    instead of resolving against the process working directory.
     """
-    workspace = workspace.resolve()
-    target = (workspace / path).resolve()
-    if not target.is_relative_to(workspace):
-        raise ValueError(f"Path escapes the workspace: {path} (must stay inside {workspace})")
+    target = Path(path)
+    if not target.is_absolute():
+        raise ValueError(
+            "tool path must be absolute; pre_tool_use must normalize it"
+        )
     return target
-
-
-def _reject_git_metadata(path: str, target: Path, workspace: Path) -> None:
-    """Refuse mutations of git metadata, which can execute outside the harness.
-
-    Reads and searches remain allowed; only write/edit targets are blocked.
-    The comparison is case-insensitive because macOS and Windows file systems
-    can resolve ``.GIT`` to the same directory as ``.git``.
-    """
-    parts = (*Path(path).parts, *target.relative_to(workspace).parts)
-    if any(part.casefold() == ".git" for part in parts):
-        raise ValueError(f"Refusing to modify git metadata: {path}")
-
-
-def _stays_inside(path: Path, workspace: Path) -> bool:
-    """Return True when an already-located path resolves inside the workspace.
-
-    Directory walkers hand back lexical paths, so a symlink entry can look
-    like a workspace child while reading it opens a file outside. Check each
-    entry after resolving it instead of trusting the lexical path.
-    """
-    try:
-        return path.resolve().is_relative_to(workspace)
-    except OSError:
-        return False
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -122,7 +100,7 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
 
 
 def read_file(
-    path: str, workspace: Path, offset: int = 1, limit: int = READ_DEFAULT_LIMIT
+    path: str, offset: int = 1, limit: int = READ_DEFAULT_LIMIT
 ) -> str:
     """Read a file or directory.
 
@@ -133,27 +111,26 @@ def read_file(
     if limit < 1:
         raise ValueError("limit must be >= 1")
 
-    workspace = workspace.resolve()
-    target = _resolve(path, workspace)
+    target = _absolute(path)
     if target.is_dir():
-        return _read_directory(target, path, workspace, offset, limit)
+        return _read_directory(target, offset, limit)
     if not target.is_file():
-        raise FileNotFoundError(f"File not found: {path}")
+        raise FileNotFoundError(f"File not found: {target}")
 
     data = target.read_bytes()
     if b"\x00" in data:
-        raise ValueError(f"Cannot read binary file: {path}")
+        raise ValueError(f"Cannot read binary file: {target}")
     lines = data.decode("utf-8", errors="replace").splitlines()
     if not lines:
         if offset > 1:
-            raise ValueError(f"Offset out of range: {path} has 0 lines")
-        return f"Read file {path}, 0 lines"
+            raise ValueError(f"Offset out of range: {target} has 0 lines")
+        return f"Read file {target}, 0 lines"
     if offset > len(lines):
-        raise ValueError(f"Offset out of range: {path} has {len(lines)} lines")
+        raise ValueError(f"Offset out of range: {target} has {len(lines)} lines")
 
     selected = lines[offset - 1 : offset - 1 + limit]
     end = offset + len(selected) - 1
-    body = [f"Read file {path}, lines {offset}-{end}"]
+    body = [f"Read file {target}, lines {offset}-{end}"]
     for number, line in enumerate(selected, start=offset):
         if len(line) > READ_MAX_LINE_CHARS:
             line = line[:READ_MAX_LINE_CHARS] + "…"
@@ -163,23 +140,20 @@ def read_file(
     return "\n".join(body)
 
 
-def _read_directory(
-    target: Path, display: str, workspace: Path, offset: int, limit: int
-) -> str:
+def _read_directory(target: Path, offset: int, limit: int) -> str:
     entries = [entry for entry in sorted(target.iterdir(), key=lambda p: p.name)]
     if not entries:
         if offset > 1:
-            raise ValueError(f"Offset out of range: {display} has 0 entries")
-        return f"Read directory {display}, 0 entries"
+            raise ValueError(f"Offset out of range: {target} has 0 entries")
+        return f"Read directory {target}, 0 entries"
     if offset > len(entries):
-        raise ValueError(f"Offset out of range: {display} has {len(entries)} entries")
+        raise ValueError(f"Offset out of range: {target} has {len(entries)} entries")
 
     selected = entries[offset - 1 : offset - 1 + limit]
     end = offset + len(selected) - 1
-    body = [f"Read directory {display}, entries {offset}-{end}"]
+    body = [f"Read directory {target}, entries {offset}-{end}"]
     for entry in selected:
-        relative = entry.relative_to(workspace)
-        body.append(f"{relative}/" if entry.is_dir() else str(relative))
+        body.append(f"{entry}/" if entry.is_dir() else str(entry))
     if end < len(entries):
         body.append(f"[Output truncated. Continue reading with offset: {end + 1}]")
     return "\n".join(body)
@@ -189,8 +163,9 @@ READ_TOOL = Tool(
     name="read",
     description=(
         "Read a file or directory. Files return `line: content`; "
-        "directories return entries; use offset/limit for large files or "
-        f"directories (default: start at 1, at most {READ_DEFAULT_LIMIT} lines/entries). "
+        "directories return a non-recursive entry list; use offset/limit for "
+        f"large files or directories (default: start at 1, at most "
+        f"{READ_DEFAULT_LIMIT} lines/entries). "
         "Prefer this over shell cat / head / tail / ls."
     ),
     parameters={
@@ -198,7 +173,7 @@ READ_TOOL = Tool(
         "properties": {
             "path": {
                 "type": "string",
-                "description": "File or directory to read (relative to the workspace)",
+                "description": "Absolute file or directory path to read",
             },
             "offset": {
                 "type": "integer",
@@ -244,22 +219,20 @@ def _validate_glob_pattern(pattern: str) -> None:
 
 def find_files(
     pattern: str,
-    workspace: Path,
-    path: str = ".",
+    path: str,
     hidden: bool = False,
     limit: int = GLOB_DEFAULT_LIMIT,
 ) -> str:
-    """Find files by glob pattern and return paths relative to the workspace."""
+    """Find files by glob pattern and return absolute paths."""
     if not pattern:
         raise ValueError("pattern must not be empty")
     _validate_glob_pattern(pattern)
     if limit < 1:
         raise ValueError("limit must be >= 1")
 
-    workspace = workspace.resolve()
-    base = _resolve(path, workspace)
+    base = _absolute(path)
     if not base.is_dir():
-        raise NotADirectoryError(f"{path} is not a directory")
+        raise NotADirectoryError(f"{base} is not a directory")
     try:
         targets = sorted(base.glob(pattern), key=str)
     except (ValueError, NotImplementedError) as exc:
@@ -270,14 +243,11 @@ def find_files(
     for target in targets:
         if not target.is_file() or not target.is_relative_to(base):
             continue
-        if not _stays_inside(target, workspace):
-            continue
-        relative = target.relative_to(workspace)
         if not hidden and any(
             part.startswith(".") for part in target.relative_to(base).parts
         ):
             continue
-        results.append(str(relative))
+        results.append(str(target))
         if len(results) >= limit:
             truncated = True
             break
@@ -309,10 +279,7 @@ GLOB_TOOL = Tool(
             },
             "path": {
                 "type": "string",
-                "description": (
-                    "Directory to start from "
-                    "(relative to the workspace; default .)"
-                ),
+                "description": "Absolute directory to start from",
             },
             "hidden": {
                 "type": "boolean",
@@ -327,7 +294,7 @@ GLOB_TOOL = Tool(
                 ),
             },
         },
-        "required": ["pattern"],
+        "required": ["pattern", "path"],
     },
     func=find_files,
     risk=ToolRisk.LOW,
@@ -388,8 +355,7 @@ def _expand_braces(pattern: str) -> list[str]:
 
 def grep_files(
     pattern: str,
-    workspace: Path,
-    path: str = ".",
+    path: str,
     include: str | None = None,
     literal: bool = False,
     caseSensitive: bool = True,
@@ -407,18 +373,15 @@ def grep_files(
     except re.error as exc:
         raise ValueError(f"Invalid regex pattern: {exc}") from exc
 
-    workspace = workspace.resolve()
-    base = _resolve(path, workspace)
+    base = _absolute(path)
     if not base.exists():
-        raise FileNotFoundError(f"Search path does not exist: {path}")
+        raise FileNotFoundError(f"Search path does not exist: {base}")
 
     include_patterns = _expand_braces(include) if include else []
     matches: list[tuple[str, int, str]] = []
     truncated = False
 
     for target in _iter_files(base):
-        if not _stays_inside(target, workspace):
-            continue
         if include_patterns:
             relative_to_base = (
                 target.relative_to(base) if base.is_dir() else Path(target.name)
@@ -436,14 +399,13 @@ def grep_files(
         if text is None:
             continue
 
-        relative = target.relative_to(workspace)
         for lineno, line in enumerate(text.splitlines(), start=1):
             if not regex.search(line):
                 continue
             shown = line.rstrip()
             if len(shown) > GREP_MAX_LINE_CHARS:
                 shown = shown[:GREP_MAX_LINE_CHARS] + "…"
-            matches.append((str(relative), lineno, shown))
+            matches.append((str(target), lineno, shown))
             if len(matches) >= limit:
                 truncated = True
                 break
@@ -455,12 +417,12 @@ def grep_files(
 
     lines = [f"Found {len(matches)} matches"]
     current = ""
-    for relative, lineno, shown in matches:
-        if relative != current:
+    for target, lineno, shown in matches:
+        if target != current:
             if current:
                 lines.append("")
-            current = relative
-            lines.append(f"{relative}:")
+            current = target
+            lines.append(f"{target}:")
         lines.append(f"  Line {lineno}: {shown}")
     if truncated:
         lines.append("")
@@ -489,10 +451,7 @@ GREP_TOOL = Tool(
             },
             "path": {
                 "type": "string",
-                "description": (
-                    "File or directory to search "
-                    "(relative to the workspace; default .)"
-                ),
+                "description": "Absolute file or directory to search",
             },
             "include": {
                 "type": "string",
@@ -521,49 +480,9 @@ GREP_TOOL = Tool(
                 ),
             },
         },
-        "required": ["pattern"],
+        "required": ["pattern", "path"],
     },
     func=grep_files,
-    risk=ToolRisk.LOW,
-)
-
-
-# ---- list -----------------------------------------------------------------
-
-
-def list_dir(workspace: Path, path: str = ".") -> str:
-    """List directory entries; directories get a trailing /."""
-    target = _resolve(path, workspace)
-    if target.is_file():
-        raise NotADirectoryError(f"{path} is a file, not a directory")
-    if not target.is_dir():
-        raise FileNotFoundError(f"Directory not found: {path}")
-
-    lines: list[str] = []
-    for entry in sorted(target.iterdir(), key=lambda p: p.name):
-        lines.append(entry.name + ("/" if entry.is_dir() else ""))
-        if len(lines) >= LIST_MAX_ENTRIES:
-            lines.append(f"... (only first {LIST_MAX_ENTRIES} entries shown)")
-            break
-    return "\n".join(lines) if lines else "No entries found"
-
-
-LIST_TOOL = Tool(
-    name="list",
-    description=(
-        "List directory entries; directories get a trailing /. "
-        "Prefer this over shell ls."
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Directory path (relative to the workspace; default .)",
-            },
-        },
-    },
-    func=list_dir,
     risk=ToolRisk.LOW,
 )
 
@@ -575,7 +494,6 @@ def edit_file(
     path: str,
     oldString: str,
     newString: str,
-    workspace: Path,
     replaceAll: bool = False,
 ) -> str:
     """Exact string replacement; oldString must be unique unless replaceAll=True."""
@@ -586,16 +504,14 @@ def edit_file(
             "oldString must not be empty. Use write to create or overwrite a file."
         )
 
-    workspace = workspace.resolve()
-    target = _resolve(path, workspace)
-    _reject_git_metadata(path, target, workspace)
+    target = _absolute(path)
     if not target.is_file():
-        raise FileNotFoundError(f"File not found: {path}")
+        raise FileNotFoundError(f"File not found: {target}")
     text = target.read_text(encoding="utf-8")
     count = text.count(oldString)
     if count == 0:
         raise ValueError(
-            f"Could not find oldString in {path}. "
+            f"Could not find oldString in {target}. "
             "It must match exactly, including whitespace and indentation."
         )
     if count > 1 and not replaceAll:
@@ -613,7 +529,7 @@ def edit_file(
     )
     target.write_text(updated, encoding="utf-8")
     suffix = "" if replacements == 1 else "s"
-    return f"Edited {path} ({replacements} replacement{suffix})"
+    return f"Edited {target} ({replacements} replacement{suffix})"
 
 
 EDIT_TOOL = Tool(
@@ -626,7 +542,10 @@ EDIT_TOOL = Tool(
     parameters={
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File to edit"},
+            "path": {
+                "type": "string",
+                "description": "Absolute file path to edit",
+            },
             "oldString": {
                 "type": "string",
                 "description": "Exact text to find and replace",
@@ -653,18 +572,16 @@ EDIT_TOOL = Tool(
 # ---- write ----------------------------------------------------------------
 
 
-def write_file(path: str, content: str, workspace: Path) -> str:
+def write_file(path: str, content: str) -> str:
     """Write a file (overwrite existing content, create parent directories)."""
-    workspace = workspace.resolve()
-    target = _resolve(path, workspace)
-    _reject_git_metadata(path, target, workspace)
+    target = _absolute(path)
     if target.is_dir():
-        raise IsADirectoryError(f"{path} is a directory")
+        raise IsADirectoryError(f"{target} is a directory")
     existed = target.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     action = "Wrote" if existed else "Created"
-    return f"{action} file successfully: {path}"
+    return f"{action} file successfully: {target}"
 
 
 WRITE_TOOL = Tool(
@@ -678,7 +595,7 @@ WRITE_TOOL = Tool(
         "properties": {
             "path": {
                 "type": "string",
-                "description": "File path (relative to the workspace)",
+                "description": "Absolute file path",
             },
             "content": {"type": "string", "description": "Full content to write"},
         },
@@ -706,8 +623,7 @@ def _shell_timeout_seconds(timeout: object) -> float:
 
 async def run_shell(
     command: str,
-    workspace: Path,
-    workdir: str | None = None,
+    workdir: str,
     timeout: int = SHELL_TIMEOUT_MS,
     shell_executor: ShellExecutor | None = None,
 ) -> str:
@@ -717,13 +633,11 @@ async def run_shell(
     owned by the injected executor, so a sandbox backend can replace the local
     one without changing the tool contract.
     """
-    workspace = workspace.resolve()
-    # The working directory is validated here, before any backend runs. The
-    # seatbelt profile only allows writes under the workspace/temp roots, so a
-    # resolved cwd inside the workspace is also what the sandbox needs.
-    cwd = _resolve(workdir, workspace) if workdir else workspace
+    # The model supplies an absolute workdir. The seatbelt profile remains the
+    # shell boundary and limits writes to the workspace/temp roots.
+    cwd = _absolute(workdir)
     if not cwd.is_dir():
-        raise NotADirectoryError(f"Working directory does not exist: {workdir or '.'}")
+        raise NotADirectoryError(f"Working directory does not exist: {cwd}")
     timeout_seconds = _shell_timeout_seconds(timeout)
     # The session injects its selected backend through ToolManager. Direct
     # callers (tests, hosts) default to the local backend.
@@ -749,9 +663,10 @@ SHELL_TOOL = Tool(
     name=SHELL_TOOL_NAME,
     description=(
         "Run a shell command and return its output. It runs through the configured "
-        "shell backend; see `shell_backend` in `<agent status>`. Keep project paths "
-        "inside the workspace. Prefer dedicated tools; use shell only for operations "
-        "that truly need it, such as tests, builds, git, or package managers. "
+        "shell backend; see `shell_backend` in `<agent status>`. Use absolute "
+        "paths; the sandbox backend governs what the command can access. Prefer "
+        "dedicated tools; use shell only for operations that truly need it, "
+        "such as tests, builds, git, or package managers. "
         "workdir sets the working directory (do not use cd); "
         f"timeout is in milliseconds (default {SHELL_TIMEOUT_MS}, max {SHELL_TIMEOUT_MAX_MS})."
     ),
@@ -761,10 +676,7 @@ SHELL_TOOL = Tool(
             "command": {"type": "string", "description": "Command to execute"},
             "workdir": {
                 "type": "string",
-                "description": (
-                    "Working directory "
-                    "(relative to the workspace; default current directory)"
-                ),
+                "description": "Absolute working directory",
             },
             "timeout": {
                 "type": "integer",
@@ -776,7 +688,7 @@ SHELL_TOOL = Tool(
                 ),
             },
         },
-        "required": ["command"],
+        "required": ["command", "workdir"],
     },
     func=run_shell,
     risk=ToolRisk.HIGH,
@@ -1132,7 +1044,6 @@ def default_tools() -> list[Tool]:
         READ_TOOL,
         GLOB_TOOL,
         GREP_TOOL,
-        LIST_TOOL,
         EDIT_TOOL,
         WRITE_TOOL,
         SHELL_TOOL,
@@ -1143,16 +1054,24 @@ def default_tools() -> list[Tool]:
 # Keys the manager injects itself. Model-supplied values are dropped so a
 # hallucinated or injected argument cannot replace the session's backends.
 _INJECTED_TOOL_KEYS = frozenset(
-    {"workspace", "subagent_runner", "user_skills_dir", "shell_executor"}
+    {
+        "workspace",
+        "subagent_runner",
+        "user_skills_dir",
+        "shell_executor",
+    }
 )
+
+# Only skill discovery still needs the project root; paths are absolute.
+_WORKSPACE_TOOL_NAMES = frozenset({SKILL_TOOL_NAME})
 
 
 class ToolManager:
     """Holds the tool set and the session's shell backend.
 
     Build schemas, execute by name, normalize errors, and inject the per-session
-    runtime dependencies (workspace, subagent runner, skills root, shell
-    backend) into otherwise stateless tools.
+    runtime dependencies (workspace for skill discovery, subagent runner,
+    skills root, shell backend) into otherwise stateless tools.
     """
 
     def __init__(
@@ -1231,7 +1150,12 @@ class ToolManager:
         name: str,
         args: dict[str, object],
     ) -> str:
-        """Execute a tool; any exception becomes Error text so the model can recover."""
+        """Execute a tool; any exception becomes Error text so the model can recover.
+
+        The session's pre_tool_use path policy normalizes declared path
+        arguments to absolute paths before this method runs. Standalone callers
+        must pass absolute paths themselves.
+        """
         tool = self._tools.get(name)
         if tool is None:
             return f"Error: unknown tool {name}"
@@ -1245,7 +1169,7 @@ class ToolManager:
             # never operates on the workspace itself.
             if self._subagent_runner is not None:
                 kwargs["subagent_runner"] = self._subagent_runner
-        else:
+        if name in _WORKSPACE_TOOL_NAMES:
             kwargs["workspace"] = self.workspace
         if name == SKILL_TOOL_NAME and self._user_skills_dir is not None:
             kwargs["user_skills_dir"] = self._user_skills_dir

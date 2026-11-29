@@ -58,7 +58,8 @@ DEFAULT_MAX_STEPS = 100
 SUBAGENT_MAX_PARALLEL = 3
 
 # Shell backend selection. "require" (default) fails closed when no sandbox is
-# available; "auto" falls back to local execution with an explicit status.
+# available; "auto" falls back to local execution with an explicit status;
+# "off" forces local execution.
 SHELL_BACKEND_MODE_CHOICES = ("auto", "off", "require")
 SHELL_BACKEND_MODE_DEFAULT = "require"
 

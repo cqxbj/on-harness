@@ -12,6 +12,8 @@ Handler signatures are event-specific:
 - session_start(workspace: str)
 - session_stop(reason: str)
 - pre_tool_use(name: str, args: dict, tool_call_id: str | None) -> str | None
+  A truthy return denies execution. The built-in path check validates args
+  as-is and does not rewrite them.
 - post_tool_use(name, args, tool_call_id, result, executed) -> None
 - pre_compact(context) -> str | None
 - stop(steps: int, answer: str | None, error: str | None) -> None
