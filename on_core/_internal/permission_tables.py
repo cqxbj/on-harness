@@ -25,9 +25,9 @@ class PathRule:
     ``args`` are absolute path arguments. ``optional`` args may be omitted; the
     tool function supplies its own default at execution time. ``protected_parts``
     are path components a mutating tool may not target. ``outside_action`` decides
-    what happens when the target leaves the workspace in build mode: ALLOW,
-    CONFIRM (ask), or DENY. The check hook validates the model's arguments as-is;
-    it does not rewrite or fill them.
+    what happens when the target leaves the workspace, in build and plan alike:
+    ALLOW, CONFIRM (ask), or DENY. The check hook validates the model's arguments
+    as-is; it does not rewrite or fill them.
     """
 
     args: tuple[str, ...] = ()

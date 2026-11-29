@@ -145,32 +145,34 @@ def evaluate_permission(
     The first matching step wins:
 
     1. Unknown tools are denied.
-    2. Plan mode is read-only: low-risk tools run, everything else is denied.
+    2. Plan mode is read-only: anything but low-risk tools is denied outright.
     3. Declared path args apply ``PathRule.outside_action`` when a target
-       leaves the workspace (read/glob/grep/edit/write path, shell workdir).
-    4. Every other non-shell tool runs without confirmation in build mode.
-    5. Shell commands ask when the command is missing, matches a destructive
+       leaves the workspace (read/glob/grep/edit/write path, shell workdir),
+       in build and plan alike.
+    4. Plan mode: the remaining low-risk tools run.
+    5. Every other non-shell tool runs without confirmation in build mode.
+    6. Shell commands ask when the command is missing, matches a destructive
        or sensitive pattern, or the command-path rail finds an absolute or
        home-relative target outside the workspace.
-    6. Any remaining shell command runs.
+    7. Any remaining shell command runs.
 
-    ``workspace`` enables the outside-workspace checks (steps 3 and 5); direct
+    ``workspace`` enables the outside-workspace checks (steps 3 and 6); direct
     callers that pass no workspace get mode and pattern decisions only.
     """
     # 1. Unknown tools can never run.
     if tool is None:
         return ToolPermission.DENY, "unknown tool"
 
-    # 2. plan is a hard read-only cap; it never prompts.
-    if mode is ApprovalMode.PLAN:
-        if tool.risk is ToolRisk.LOW:
-            return ToolPermission.ALLOW, "read-only tool in plan mode"
+    # 2. plan is a hard read-only cap: mutating tools are denied before any
+    #    outside-workspace confirmation, so plan never prompts for a change.
+    if mode is ApprovalMode.PLAN and tool.risk is not ToolRisk.LOW:
         return ToolPermission.DENY, "plan mode is read-only"
 
     # 3. Outside-workspace policy for declared path args (read/glob/grep/edit/
-    #    write path, shell workdir). The path check hook already validated these
-    #    arguments; this only maps the target's location onto the tool's
-    #    configured action. Shell command text is scanned separately below.
+    #    write path, shell workdir), in both modes. The path check hook already
+    #    validated these arguments; this only maps the target's location onto
+    #    the tool's configured action. Shell command text is scanned separately
+    #    below.
     if workspace is not None:
         outside = _outside_path_decision(tool.name, args, workspace)
         if outside is ToolPermission.DENY:
@@ -178,11 +180,15 @@ def evaluate_permission(
         if outside is ToolPermission.CONFIRM:
             return ToolPermission.CONFIRM, "target outside the workspace"
 
-    # 4. build mode: every remaining non-shell tool runs.
+    # 4. plan: the remaining low-risk tools run.
+    if mode is ApprovalMode.PLAN:
+        return ToolPermission.ALLOW, "read-only tool in plan mode"
+
+    # 5. build mode: every remaining non-shell tool runs.
     if tool.name != SHELL_TOOL_NAME:
         return ToolPermission.ALLOW, "non-shell tool in build mode"
 
-    # 5. Shell: ask before malformed, destructive, or outside-workspace
+    # 6. Shell: ask before malformed, destructive, or outside-workspace
     #    commands. The command-path rail is a heuristic; shell confinement
     #    still belongs to the sandbox backend.
     command = args.get("command")
@@ -195,5 +201,5 @@ def evaluate_permission(
     if workspace is not None and _shell_outside(command, workspace):
         return ToolPermission.CONFIRM, "shell target outside the workspace"
 
-    # 6. An ordinary shell command runs.
+    # 7. An ordinary shell command runs.
     return ToolPermission.ALLOW, "shell command"

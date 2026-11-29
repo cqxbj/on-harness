@@ -62,13 +62,16 @@ def default_agent_profiles(
             prompt_template=prompt_template,
             max_steps=max_steps,
             approval=ApprovalMode.BUILD,
-            description="File tools run; destructive shell asks.",
+            description=(
+                "In-workspace tools run; outside-workspace targets and "
+                "destructive shell commands ask."
+            ),
         ),
         "plan": AgentProfile(
             prompt_template=prompt_template,
             max_steps=max_steps,
             approval=ApprovalMode.PLAN,
-            description="Read-only tools only.",
+            description="Read-only tools run; outside-workspace targets ask.",
         ),
     }
 

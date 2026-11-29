@@ -37,9 +37,11 @@ def _section_label(text: str, palette: Palette) -> ft.Text:
     )
 
 
-_AGENT_META: dict[str, tuple[ft.IconData, str]] = {
-    "build": (ft.Icons.BUILD, "File tools run; destructive shell asks"),
-    "plan": (ft.Icons.LOCK_OUTLINE, "Read-only"),
+# Agent menu icons; unknown names fall back to SMART_TOY. Policy descriptions
+# are core-owned and model-facing only (<agent status>), not shown in the menu.
+_AGENT_ICONS: dict[str, ft.IconData] = {
+    "build": ft.Icons.BUILD,
+    "plan": ft.Icons.LOCK_OUTLINE,
 }
 
 
@@ -471,28 +473,15 @@ def ComposerView(
             bgcolor=palette.surface_raised,
         )
 
-    agent_items = []
-    for name in agent_names:
-        icon, description = _AGENT_META.get(name, (ft.Icons.SMART_TOY, name))
-        agent_items.append(
-            ft.PopupMenuItem(
-                content=ft.Column(
-                    [
-                        ft.Text(name.title(), size=12),
-                        ft.Text(
-                            description,
-                            size=11,
-                            color=palette.text_tertiary,
-                        ),
-                    ],
-                    spacing=0,
-                    tight=True,
-                ),
-                icon=icon,
-                checked=name == agent_name,
-                on_click=lambda _e, n=name: on_agent(n),
-            )
+    agent_items = [
+        ft.PopupMenuItem(
+            content=ft.Text(name.title(), size=12),
+            icon=_AGENT_ICONS.get(name, ft.Icons.SMART_TOY),
+            checked=name == agent_name,
+            on_click=lambda _e, n=name: on_agent(n),
         )
+        for name in agent_names
+    ]
     # Explicit list[ft.Control]: list is invariant, so inferred narrow list
     # types would not match the controls parameters.
     model_chip_controls: list[ft.Control] = [
