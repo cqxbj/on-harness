@@ -42,9 +42,6 @@ Identity and read-only state
         model_name, reasoning_effort, workspace. Never cache a view.
     context_usage() -> dict | None
         Latest measured usage snapshot, or None when the provider omits it.
-    tool_decision(name, args) -> ToolPermission
-        Policy query used by both enforcement and display; shell confirmation
-        patterns are included, so it reflects the exact decision for the current agent.
 
 Lifecycle
     bind_ui_bridge_callbacks(ui: UIBridge) -> None
@@ -133,8 +130,7 @@ from ._internal.hook import HookDispatcher, HookEvent
 from ._internal.llm import LLMClient
 from ._internal.permissions import (
     check_tool_paths,
-    decide,
-    outside_path_decision,
+    evaluate_permission,
 )
 from ._internal.prompts import (
     COMPACTION_PROMPT,
@@ -431,21 +427,6 @@ class SessionRuntime:
         """Return the latest measured context usage, when available."""
         return usage(self._context)
 
-    def _evaluate_tool(
-        self,
-        name: str,
-        args: dict[str, object],
-    ) -> tuple[ToolPermission, str]:
-        """Return the decision and its reason for one tool call."""
-        tool = self._tool_manager.get(name)
-        if tool is None:
-            return ToolPermission.DENY, f"unknown tool {name}"
-        return decide(tool, args, self._agent.approval)
-
-    def tool_decision(self, name: str, args: dict[str, object]) -> ToolPermission:
-        """Return the policy decision for a tool call in the current mode."""
-        return self._evaluate_tool(name, args)[0]
-
     # ------------------------------------------------------------------
     # Internal: accessors
     # ------------------------------------------------------------------
@@ -524,7 +505,12 @@ class SessionRuntime:
         if tool is None:
             return None  # _check_tool_exists already rejected it
 
-        decision, reason = self._evaluate_tool(name, tool_args)
+        decision, reason = evaluate_permission(
+            tool,
+            tool_args,
+            self._agent.approval,
+            self._tool_manager.workspace,
+        )
         if decision is ToolPermission.DENY:
             if self._agent.approval is ApprovalMode.PLAN:
                 return (
@@ -532,16 +518,6 @@ class SessionRuntime:
                     "Switch to build to make changes."
                 )
             return f"Error: tool '{name}' denied: {reason}"
-        outside = outside_path_decision(
-            name,
-            tool_args,
-            self._tool_manager.workspace,
-        )
-        if outside is ToolPermission.DENY:
-            return f"Error: tool '{name}' denied: target outside the workspace"
-        if outside is ToolPermission.CONFIRM:
-            decision = ToolPermission.CONFIRM
-            reason = "write target outside the workspace"
         if decision is ToolPermission.CONFIRM:
             if self._ui_bridge is None:
                 return "Error: session UI bridge is not bound."

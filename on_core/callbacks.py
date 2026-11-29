@@ -6,8 +6,8 @@ only the parameter *types* — the two adjacent ``str`` values are anonymous —
 parameter meaning is carried by the type itself here.
 
 UIBridge is the push half of the host contract. The pull half is
-``SessionRuntime.view()``, ``context_usage()``, and ``tool_decision()``; raw
-conversation history is never handed to the host.
+``SessionRuntime.view()`` and ``context_usage()``; raw conversation history is
+never handed to the host.
 """
 
 from __future__ import annotations

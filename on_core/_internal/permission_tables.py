@@ -40,9 +40,9 @@ class PathRule:
 # because its ``file`` argument is relative to a skill directory, which may live
 # outside the workspace by design.
 TOOL_PATH_RULES: dict[str, PathRule] = {
-    "read": PathRule(("path",)),
-    "glob": PathRule(("path",)),
-    "grep": PathRule(("path",)),
+    "read": PathRule(("path",), outside_action=ToolPermission.CONFIRM),
+    "glob": PathRule(("path",), outside_action=ToolPermission.CONFIRM),
+    "grep": PathRule(("path",), outside_action=ToolPermission.CONFIRM),
     "edit": PathRule(
         ("path",),
         protected_parts=(".git",),
@@ -53,7 +53,7 @@ TOOL_PATH_RULES: dict[str, PathRule] = {
         protected_parts=(".git",),
         outside_action=ToolPermission.CONFIRM,
     ),
-    "shell": PathRule(("workdir",)),
+    "shell": PathRule(("workdir",), outside_action=ToolPermission.CONFIRM),
 }
 
 # Commands that are obviously destructive. A match asks the user for

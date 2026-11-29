@@ -673,7 +673,13 @@ SHELL_TOOL = Tool(
     parameters={
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Command to execute"},
+            "command": {
+                "type": "string",
+                "description": (
+                    "Command to execute. Use absolute paths for files you "
+                    "create, modify, or delete."
+                ),
+            },
             "workdir": {
                 "type": "string",
                 "description": "Absolute working directory",
