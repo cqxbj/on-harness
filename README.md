@@ -13,10 +13,6 @@
 > under active development and will keep being optimized; interfaces may break
 > between commits.
 
-<p align="center">
-  <img src="assets/screenshot.png" alt="On Harness desktop app" width="860">
-</p>
-
 ## What this is
 
 On Harness is a learning project for building a coding-agent harness from
@@ -27,6 +23,10 @@ framework.
 
 The OpenAI SDK handles streaming chat completions and Flet provides the desktop
 toolkit. The runtime in between is implemented in this repository.
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="On Harness desktop app" width="860">
+</p>
 
 ## How it fits together
 
