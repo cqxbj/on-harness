@@ -577,5 +577,13 @@ def ComposerView(
             color=palette.shadow,
             offset=ft.Offset(0, 6),
         ),
-        content=ft.Column(composer_controls, spacing=6, tight=True),
+        # STRETCH: under loose width constraints the multiline TextField
+        # shrink-wraps to its intrinsic width, so the editable area stays
+        # narrow while the chips row below stretches the box wide.
+        content=ft.Column(
+            composer_controls,
+            spacing=6,
+            tight=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        ),
     )
