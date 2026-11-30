@@ -1,8 +1,8 @@
 {
   "api_key": "",
-  "base_url": "https://api.openai.com/v1",
-  "model": "gpt-4o-mini",
-  "context_window": 300000,
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "context_window": 1000000,
   "compact_at_percent": 80,
   "shell_backend_mode": "require"
 }
