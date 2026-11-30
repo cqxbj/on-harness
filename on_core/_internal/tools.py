@@ -79,6 +79,8 @@ def _absolute(path: str) -> Path:
     runs. A relative value here means that step did not run, so fail loudly
     instead of resolving against the process working directory.
     """
+    if not isinstance(path, str):
+        raise ValueError("path must be a string")
     target = Path(path)
     if not target.is_absolute():
         raise ValueError(
@@ -106,6 +108,10 @@ def read_file(
 
     Files return `line: content`; directories return a paged entry list.
     """
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError("offset must be an integer")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
     if offset < 1:
         raise ValueError("offset must be >= 1")
     if limit < 1:
@@ -224,9 +230,15 @@ def find_files(
     limit: int = GLOB_DEFAULT_LIMIT,
 ) -> str:
     """Find files by glob pattern and return absolute paths."""
+    if not isinstance(pattern, str):
+        raise ValueError("pattern must be a string")
     if not pattern:
         raise ValueError("pattern must not be empty")
+    if not isinstance(hidden, bool):
+        raise ValueError("hidden must be a boolean")
     _validate_glob_pattern(pattern)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
     if limit < 1:
         raise ValueError("limit must be >= 1")
 
@@ -362,8 +374,18 @@ def grep_files(
     limit: int = GREP_DEFAULT_LIMIT,
 ) -> str:
     """Search file contents and return `Line N: text` grouped by file."""
+    if not isinstance(pattern, str):
+        raise ValueError("pattern must be a string")
     if not pattern:
         raise ValueError("pattern must not be empty")
+    if include is not None and not isinstance(include, str):
+        raise ValueError("include must be a string")
+    if not isinstance(literal, bool):
+        raise ValueError("literal must be a boolean")
+    if not isinstance(caseSensitive, bool):
+        raise ValueError("caseSensitive must be a boolean")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
     if limit < 1:
         raise ValueError("limit must be >= 1")
 
@@ -497,6 +519,12 @@ def edit_file(
     replaceAll: bool = False,
 ) -> str:
     """Exact string replacement; oldString must be unique unless replaceAll=True."""
+    if not isinstance(replaceAll, bool):
+        raise ValueError("replaceAll must be a boolean")
+    if not isinstance(oldString, str):
+        raise ValueError("oldString must be a string")
+    if not isinstance(newString, str):
+        raise ValueError("newString must be a string")
     if oldString == newString:
         raise ValueError("No changes to apply: oldString and newString are identical.")
     if oldString == "":
@@ -574,6 +602,8 @@ EDIT_TOOL = Tool(
 
 def write_file(path: str, content: str) -> str:
     """Write a file (overwrite existing content, create parent directories)."""
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
     target = _absolute(path)
     if target.is_dir():
         raise IsADirectoryError(f"{target} is a directory")
@@ -635,6 +665,8 @@ async def run_shell(
     """
     # The model supplies an absolute workdir. The seatbelt profile remains the
     # shell boundary and limits writes to the workspace/temp roots.
+    if not isinstance(command, str):
+        raise ValueError("command must be a string")
     cwd = _absolute(workdir)
     if not cwd.is_dir():
         raise NotADirectoryError(f"Working directory does not exist: {cwd}")
@@ -766,9 +798,9 @@ def load_skill(
         raise ValueError(f"unknown skill '{name}'")
     if file is not None and not isinstance(file, str):
         raise ValueError("file must be a string")
-    if not isinstance(offset, int) or offset < 1:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 1:
         raise ValueError("offset must be an integer >= 1")
-    if not isinstance(limit, int) or limit < 1:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("limit must be an integer >= 1")
 
     # Highest priority first: project-level wins; user-level is the fallback.
@@ -969,6 +1001,12 @@ async def run_subagent(
     agent: str | None = None,
 ) -> str:
     """Validate the request and hand the chosen agent name to the runner."""
+    if not isinstance(description, str):
+        raise ValueError("description must be a string")
+    if not isinstance(prompt, str):
+        raise ValueError("prompt must be a string")
+    if agent is not None and not isinstance(agent, str):
+        raise ValueError("agent must be a string")
     if not description.strip():
         raise ValueError("description must not be empty")
     if not prompt.strip():
