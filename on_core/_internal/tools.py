@@ -38,6 +38,12 @@ SKILL_FILE_MAX_BYTES = 1_000_000  # bound a single bundled-file read
 SKILL_FILE_MAX_PAGE_CHARS = MAX_OUTPUT_CHARS - 6_000
 SHELL_TIMEOUT_MS = 120_000
 SHELL_TIMEOUT_MAX_MS = 600_000
+# Shell keeps a larger model-facing budget than other tools: build/test logs
+# need more context. The marker must fit in the difference so the generic
+# dispatcher truncation never cuts the result again.
+SHELL_MAX_CHARS = 60_000
+SHELL_HEAD_CHARS = 40_000
+SHELL_TAIL_CHARS = 18_000
 # Shared by `read` and the skill tool's file mode: one page of lines/entries.
 READ_DEFAULT_LIMIT = 2_000
 READ_MAX_LINE_CHARS = 2_000  # truncate long lines in read to protect context
@@ -55,6 +61,9 @@ class Tool:
     # Risk only gates plan mode (LOW allowed, else denied). build mode runs every
     # non-shell tool regardless of risk; shell is gated by the permission engine.
     risk: ToolRisk = ToolRisk.HIGH
+    # Model-facing output cap applied by ToolManager.execute. Shell raises it;
+    # every other tool keeps the generic bound.
+    max_output_chars: int = MAX_OUTPUT_CHARS
 
 
 class SubagentRunner(Protocol):
@@ -734,8 +743,27 @@ async def run_shell(
     # model-facing contract.
     result = await executor.run(command, cwd, timeout_seconds)
     if result.timed_out:
-        return f"Error: command timed out after {int(timeout_seconds * 1000)} ms"
+        message = f"Error: command timed out after {int(timeout_seconds * 1000)} ms"
+        partial = result.output.rstrip()
+        return f"{message}\n{partial}" if partial else message
     output = result.output.rstrip()
+    if result.truncated:
+        # One honest marker: the executor counted the bytes it had to drop,
+        # and head+tail+marker stays under SHELL_MAX_CHARS so the dispatcher
+        # cap never truncates this a second time.
+        marker = (
+            f"... (output truncated: {result.omitted_bytes} bytes omitted; "
+            f"head and tail kept) ..."
+        )
+        # rstrip() can shrink a whitespace-heavy tail below head+tail; slicing
+        # then would overlap and duplicate text. Keep it whole in that case.
+        if len(output) > SHELL_HEAD_CHARS + SHELL_TAIL_CHARS:
+            output = (
+                f"{output[:SHELL_HEAD_CHARS]}\n{marker}\n"
+                f"{output[-SHELL_TAIL_CHARS:]}"
+            )
+        else:
+            output = f"{output}\n{marker}"
     if result.exit_code not in (None, 0):
         output += f"\n(exit code {result.exit_code})"
     return output or "(no output)"
@@ -782,6 +810,7 @@ SHELL_TOOL = Tool(
     },
     func=run_shell,
     risk=ToolRisk.HIGH,
+    max_output_chars=SHELL_MAX_CHARS,
 )
 
 
@@ -1280,5 +1309,6 @@ class ToolManager:
         except Exception as exc:
             # Do not raise: that would abort the turn. Feed the error back as text.
             return f"Error: {type(exc).__name__}: {exc}"
-        # Bound output so it cannot flood the following context.
-        return _truncate(str(result))
+        # Bound output so it cannot flood the following context. Tools may
+        # declare a larger cap; shell already truncated itself against it.
+        return _truncate(str(result), tool.max_output_chars)

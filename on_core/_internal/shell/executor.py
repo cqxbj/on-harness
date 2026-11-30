@@ -35,7 +35,8 @@ import os
 import shutil
 import signal
 import sys
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -44,6 +45,20 @@ from .environment import shell_environment
 
 # Bound taskkill cleanup so a wedged process tree cannot stall the turn.
 _TASKKILL_TIMEOUT_S = 5.0
+
+# Shell output retention budgets, bytes per stream. The read loop keeps the
+# first _HEAD_BYTES plus a rolling window of the last _TAIL_BYTES and discards
+# the middle, so memory stays constant regardless of how much a command
+# prints. Sized to cover the model-facing character slice even in the worst
+# case of 4 bytes per UTF-8 char (40k chars -> 160KB, 18k -> 72KB).
+_HEAD_BYTES = 192 * 1024
+_TAIL_BYTES = 96 * 1024
+# Smaller than _TAIL_BYTES so no single chunk can exceed the tail budget.
+_READ_CHUNK = 16 * 1024
+# Output written after the command exits (by processes it left running) is not
+# part of its result; bound the wait for pipe EOF so a background process
+# holding the pipe cannot stall the turn.
+_EXIT_DRAIN_GRACE_S = 2.0
 
 
 # ===========================================================================
@@ -55,15 +70,20 @@ _TASKKILL_TIMEOUT_S = 5.0
 class ShellResult:
     """Outcome of one shell command.
 
-    ``output`` is combined stdout+stderr, already decoded. ``exit_code`` is the
-    shell's status, or None when the command was killed by timeout. Backends do
-    not format this for the model; ``run_shell()`` does that so every backend
+    ``output`` is combined stdout+stderr, already decoded and bounded: when a
+    stream exceeds the retention budget its middle bytes are read (to keep the
+    pipe flowing) and discarded. ``truncated`` says that happened and
+    ``omitted_bytes`` counts the discarded bytes. ``exit_code`` is the shell's
+    status, or None when the command was killed by timeout. Backends do not
+    format this for the model; ``run_shell()`` does that so every backend
     returns the same shape.
     """
 
     output: str
     exit_code: int | None
     timed_out: bool = False
+    truncated: bool = False
+    omitted_bytes: int = 0
 
 
 class ShellExecutor(Protocol):
@@ -128,9 +148,12 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     command. On POSIX the child leads a new session, so ``killpg`` reaps the
     tree. On Windows, ``taskkill /T`` walks the process tree and is bounded so
     cleanup cannot stall the turn.
+
+    No early return on ``proc.returncode``: the leader may have exited while
+    grandchildren still hold the pipes (post-exit drain). The group id stays
+    valid until every member dies, so killpg must still run; an empty group
+    raises ProcessLookupError, which is swallowed below.
     """
-    if proc.returncode is not None:
-        return
     try:
         if sys.platform == "win32":
             killer = await asyncio.create_subprocess_exec(
@@ -153,6 +176,92 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+@dataclass
+class _StreamCapture:
+    """Bounded collector for one pipe: the first head bytes plus a rolling tail."""
+
+    head: bytearray = field(default_factory=bytearray)
+    tail: deque[bytes] = field(default_factory=deque)
+    tail_bytes: int = 0
+    total: int = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        if len(self.head) < _HEAD_BYTES:
+            self.head += chunk[: _HEAD_BYTES - len(self.head)]
+        self.tail.append(chunk)
+        self.tail_bytes += len(chunk)
+        while self.tail_bytes > _TAIL_BYTES and len(self.tail) > 1:
+            self.tail_bytes -= len(self.tail.popleft())
+
+    def snapshot(self) -> tuple[bytes, bytes, int]:
+        return bytes(self.head), b"".join(self.tail), self.total
+
+
+async def _drain_stream(
+    stream: asyncio.StreamReader,
+    capture: _StreamCapture,
+) -> None:
+    """Read one pipe to EOF, keeping only the bounded windows.
+
+    Every byte must be read: a full pipe blocks the child on write. Reading
+    and retaining are separate concerns here - the middle bytes are consumed
+    and dropped immediately.
+    """
+    while chunk := await stream.read(_READ_CHUNK):
+        capture.feed(chunk)
+
+
+async def _drain_after_exit(readers: list[asyncio.Task[None]]) -> None:
+    """Reap the pipe readers once the command has exited.
+
+    Pipes close when the process group is gone, so this is normally instant.
+    A background process the command left behind may still hold a pipe; the
+    bounded grace turns that into "report what the command itself produced"
+    instead of waiting forever for EOF.
+    """
+    try:
+        await asyncio.wait_for(asyncio.gather(*readers), _EXIT_DRAIN_GRACE_S)
+    except asyncio.TimeoutError:
+        # wait_for cancelled the gather, which cancelled the readers.
+        await asyncio.gather(*readers, return_exceptions=True)
+
+
+def _compose_result(
+    out: _StreamCapture,
+    err: _StreamCapture,
+    *,
+    exit_code: int | None,
+    timed_out: bool = False,
+) -> ShellResult:
+    """Rebuild the retained output from the head/tail views of each stream.
+
+    The views overlap when a stream is shorter than their combined budget.
+    Both describe known offsets of the same byte stream, so the duplicated
+    prefix is removed by length arithmetic - never by comparing content, since
+    legitimate repeated output must survive.
+    """
+    parts: list[str] = []
+    omitted = 0
+    truncated = False
+    for capture in (out, err):
+        head, tail, total = capture.snapshot()
+        overlap = max(0, len(head) + len(tail) - total)
+        kept = head + tail[overlap:]
+        truncated = truncated or total > _HEAD_BYTES + _TAIL_BYTES
+        omitted += total - len(kept)
+        # Decode after the byte-level splice: a character cut by the head/tail
+        # junction is whole again; only real truncation splits one in half.
+        parts.append(_decode_output(kept))
+    return ShellResult(
+        output=parts[0] + parts[1],
+        exit_code=exit_code,
+        timed_out=timed_out,
+        truncated=truncated,
+        omitted_bytes=omitted,
+    )
+
+
 async def _wait_for_process(
     proc: asyncio.subprocess.Process,
     timeout_s: float,
@@ -162,28 +271,50 @@ async def _wait_for_process(
     This is the single place where local and sandboxed backends share process
     lifecycle behavior:
 
-    - normal exit -> decoded combined output plus exit code;
-    - timeout -> kill the process group, reap it, and set ``timed_out``;
+    - normal exit -> bounded combined output plus exit code;
+    - timeout -> kill the process group, reap it, and return the output
+      captured so far with ``timed_out`` set;
     - cancellation (desktop Stop) -> kill/reap and re-raise ``CancelledError``
       so the turn loop can propagate the stop.
+
+    Pipes are drained concurrently while the command runs. The timeout wraps
+    only ``proc.wait()``: cancelling it must not cancel the readers, or the
+    output captured so far would be lost with the timeout.
     """
+    if proc.stdout is None or proc.stderr is None:
+        raise RuntimeError("shell process was started without pipes")
+    out = _StreamCapture()
+    err = _StreamCapture()
+    readers = [
+        asyncio.create_task(_drain_stream(proc.stdout, out)),
+        asyncio.create_task(_drain_stream(proc.stderr, err)),
+    ]
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout_s)
+        await asyncio.wait_for(proc.wait(), timeout_s)
+        # Inside the try on purpose: a Stop arriving during this post-exit
+        # drain must still kill the leftover process group, exactly as it did
+        # when communicate() (which also waits for EOF) sat inside the try.
+        # _drain_after_exit swallows its own grace timeout, so only the
+        # proc.wait() timeout reaches the TimeoutError branch below.
+        await _drain_after_exit(readers)
     except asyncio.TimeoutError:
-        # wait_for cancelled communicate(), but the child is still alive.
-        # Kill the whole group before reaping so grandchildren are not orphaned.
+        # The child is still alive. Kill the whole group before reaping so
+        # grandchildren are not orphaned.
         await _kill_process_group(proc)
         await proc.wait()
-        return ShellResult(output="", exit_code=None, timed_out=True)
+        await _drain_after_exit(readers)
+        return _compose_result(out, err, exit_code=None, timed_out=True)
     except asyncio.CancelledError:
         # Stop must actually stop the command, not just abandon the await.
         await _kill_process_group(proc)
         await proc.wait()
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
         raise
-    # stdout and stderr are concatenated in process order; decoding tolerates
+    # stdout and stderr are concatenated in exit order; decoding tolerates
     # UTF-8 tools and native Windows code pages.
-    output = _decode_output(out or b"") + _decode_output(err or b"")
-    return ShellResult(output=output, exit_code=proc.returncode)
+    return _compose_result(out, err, exit_code=proc.returncode)
 
 
 # ===========================================================================
