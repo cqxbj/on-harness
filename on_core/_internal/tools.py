@@ -509,6 +509,32 @@ GREP_TOOL = Tool(
 )
 
 
+# ---- line endings ---------------------------------------------------------
+
+
+def _detect_newline(data: bytes) -> str:
+    """Return the file's dominant line ending.
+
+    CRLF is checked before lone CR because it contains LF; a lone CR is the
+    classic Mac style. A file with no line break gets LF as the safe default.
+    """
+    if b"\r\n" in data:
+        return "\r\n"
+    if b"\r" in data:
+        return "\r"
+    return "\n"
+
+
+def _normalize_newlines(text: str) -> str:
+    """Normalize CRLF and lone CR to LF for matching."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _restore_newlines(text: str, eol: str) -> str:
+    """Convert LF back to the file's original line ending before writing."""
+    return text if eol == "\n" else text.replace("\n", eol)
+
+
 # ---- edit -----------------------------------------------------------------
 
 
@@ -525,9 +551,14 @@ def edit_file(
         raise ValueError("oldString must be a string")
     if not isinstance(newString, str):
         raise ValueError("newString must be a string")
-    if oldString == newString:
+
+    # Match on LF regardless of the file's line endings or what the model sent;
+    # untouched lines are restored to the file's original ending before writing.
+    old = _normalize_newlines(oldString)
+    new = _normalize_newlines(newString)
+    if old == new:
         raise ValueError("No changes to apply: oldString and newString are identical.")
-    if oldString == "":
+    if old == "":
         raise ValueError(
             "oldString must not be empty. Use write to create or overwrite a file."
         )
@@ -535,8 +566,10 @@ def edit_file(
     target = _absolute(path)
     if not target.is_file():
         raise FileNotFoundError(f"File not found: {target}")
-    text = target.read_text(encoding="utf-8")
-    count = text.count(oldString)
+    raw = target.read_bytes()
+    eol = _detect_newline(raw)
+    text = _normalize_newlines(raw.decode("utf-8"))
+    count = text.count(old)
     if count == 0:
         raise ValueError(
             f"Could not find oldString in {target}. "
@@ -551,11 +584,11 @@ def edit_file(
 
     replacements = count if replaceAll else 1
     updated = (
-        text.replace(oldString, newString)
+        text.replace(old, new)
         if replaceAll
-        else text.replace(oldString, newString, 1)
+        else text.replace(old, new, 1)
     )
-    target.write_text(updated, encoding="utf-8")
+    target.write_bytes(_restore_newlines(updated, eol).encode("utf-8"))
     suffix = "" if replacements == 1 else "s"
     return f"Edited {target} ({replacements} replacement{suffix})"
 
@@ -608,8 +641,27 @@ def write_file(path: str, content: str) -> str:
     if target.is_dir():
         raise IsADirectoryError(f"{target} is a directory")
     existed = target.exists()
+    if existed and target.is_file():
+        # Read both ends: a prefix catches normal text files, and a suffix
+        # catches long single-line files that only break near the end.
+        try:
+            with target.open("rb") as handle:
+                head = handle.read(64 * 1024)
+                size = handle.seek(0, os.SEEK_END)
+                if size > 64 * 1024:
+                    handle.seek(size - 64 * 1024)
+                    tail = handle.read()
+                else:
+                    tail = b""
+        except OSError:
+            # Unreadable (for example, write-only): keep the model's content
+            # as-is instead of failing a write that does not need old bytes.
+            pass
+        else:
+            eol = _detect_newline(head + tail)
+            content = _restore_newlines(_normalize_newlines(content), eol)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    target.write_bytes(content.encode("utf-8"))
     action = "Wrote" if existed else "Created"
     return f"{action} file successfully: {target}"
 
