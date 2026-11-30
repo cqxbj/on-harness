@@ -68,7 +68,7 @@ SHELL_BACKEND_MODE_DEFAULT = "require"
 # ---------------------------------------------------------------------------
 
 REASONING_EFFORT_DEFAULT = "medium"
-REASONING_EFFORT_CHOICES = ("off", "low", "medium", "high", "max")
+REASONING_EFFORT_CHOICES = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 class _CoreConfigValues(TypedDict, total=False):

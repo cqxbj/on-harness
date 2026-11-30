@@ -804,10 +804,9 @@ class SessionRuntime:
         """
         assistant_message, _ = await self._llm_client.chat(
             self._core_config.model,
-            self._reasoning_effort,
+            "none",
             messages,
             tools=None,
-            thinking=False,
         )
         return (assistant_message.get("content") or "").strip()
 

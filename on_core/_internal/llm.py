@@ -56,7 +56,7 @@ async def request_chat(
     tools: list[dict[str, object]] | None = None,
     on_content: Callable[[str], None] | None = None,
     on_thinking: Callable[[str], None] | None = None,
-    thinking: bool | None = None,
+    base_url: str | None = None,
 ) -> tuple[AssistantMessage, dict[str, int] | None]:
     """Call the LLM once and return (complete assistant message, usage).
 
@@ -66,31 +66,32 @@ async def request_chat(
     on_thinking. Reasoning is also stored on the assistant message as
     reasoning_content so it can be replayed when tools are present.
 
-    thinking is an internal override for utility calls (context compaction);
-    normal chat calls leave it as None to use the configured effort.
+    reasoning_effort is sent directly; ``none`` means off, so there is no
+    separate thinking toggle. DeepSeek additionally mirrors the same value in
+    ``extra_body.thinking``.
     """
     if client is None:
         raise RuntimeError(
             "API key is not configured; open Settings and add an API key."
         )
-    thinking_enabled = reasoning_effort != "off" if thinking is None else thinking
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    is_deepseek = host == "api.deepseek.com" or host.endswith(".deepseek.com")
     # The SDK's create() has a large overload set of keyword-only parameters,
-    # while this request is assembled incrementally (thinking/effort/tools are
+    # while this request is assembled incrementally (effort/tools are
     # optional). Keep this one dynamic boundary rather than falsifying types.
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": True,
         "stream_options": {"include_usage": True},
-        # DeepSeek expects this in the OpenAI SDK's extra_body field.
-        "extra_body": {
-            "thinking": {
-                "type": "enabled" if thinking_enabled else "disabled"
-            }
-        },
     }
-    if thinking_enabled:
-        kwargs["reasoning_effort"] = reasoning_effort
+    if is_deepseek:
+        kwargs["extra_body"] = {
+            "thinking": {
+                "type": "disabled" if reasoning_effort == "none" else "enabled"
+            }
+        }
+    kwargs["reasoning_effort"] = reasoning_effort
     if tools:
         kwargs["tools"] = tools
     stream = await client.chat.completions.create(**kwargs)
@@ -216,6 +217,7 @@ class LLMClient:
         *,
         user_agent: str = DEFAULT_USER_AGENT,
     ):
+        self._base_url = base_url
         self._client = build_client(
             api_key,
             base_url,
@@ -230,7 +232,6 @@ class LLMClient:
         tools: list[dict[str, object]] | None = None,
         on_content: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
-        thinking: bool | None = None,
     ) -> tuple[AssistantMessage, dict[str, int] | None]:
         return await request_chat(
             self._client,
@@ -240,5 +241,5 @@ class LLMClient:
             tools,
             on_content,
             on_thinking,
-            thinking,
+            base_url=self._base_url,
         )
