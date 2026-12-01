@@ -15,14 +15,11 @@
 
 ## What this is
 
-On Harness is a learning project for building a coding-agent harness from
-scratch in Python. The goal is to understand how the pieces fit together — the
-turn loop, tool dispatch, permissions, context management, subagents, and the
-UI boundary — by implementing them directly instead of importing an agent
-framework.
+On Harness is a coding-agent harness built from scratch in Python: a runtime
+that drives an OpenAI-compatible model through a turn loop — tool dispatch,
+permissions, context management, subagents — with a Flet desktop app on top.
+Both are under active development.
 
-The OpenAI SDK handles streaming chat completions and Flet provides the desktop
-toolkit. The runtime in between is implemented in this repository.
 
 <p align="center">
   <img src="assets/screenshot.png" alt="On Harness desktop app" width="860">
@@ -145,9 +142,9 @@ flet build macos
 
 ## Status and scope
 
-This is an early preview and a learning project, not a production product.
-Both the core runtime (agent loop, tools, permissions, sandboxing) and the
-desktop UI are under active development and will keep being optimized.
+This is an early preview, not a production product. Both the core runtime
+(agent loop, tools, permissions, sandboxing) and the desktop UI are under
+active development and will keep being optimized.
 
 The sandbox is a practical boundary for a local coding agent, not a security
 product: reads outside the denied paths remain allowed, and macOS confinement
