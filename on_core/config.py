@@ -56,6 +56,9 @@ CONTEXT_STOP_PERCENT = 90
 
 DEFAULT_MAX_STEPS = 100
 SUBAGENT_MAX_PARALLEL = 3
+# Wall-clock cap for one subagent run; a hung provider or runaway child fails
+# with a timeout report instead of blocking the parent turn indefinitely.
+SUBAGENT_TIMEOUT_S = 600
 
 # Shell backend selection. "require" (default) fails closed when no sandbox is
 # available; "auto" falls back to local execution with an explicit status;

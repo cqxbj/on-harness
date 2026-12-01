@@ -153,6 +153,7 @@ from .config import (
     REASONING_EFFORT_CHOICES,
     REASONING_EFFORT_DEFAULT,
     SUBAGENT_MAX_PARALLEL,
+    SUBAGENT_TIMEOUT_S,
     CoreConfig,
 )
 from .version import DISPLAY_VERSION
@@ -564,7 +565,17 @@ class SessionRuntime:
         child.bind_ui_bridge_callbacks(silent_ui())
         await child.start()
         try:
-            return await child.prompt(prompt)
+            # Wall-clock cap: a hung provider or runaway child must not block
+            # the parent turn forever. On timeout, wait_for cancels the child
+            # prompt and we return a report instead of hanging.
+            return await asyncio.wait_for(
+                child.prompt(prompt), timeout=SUBAGENT_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            return (
+                f"Error: subagent '{name}' timed out after {SUBAGENT_TIMEOUT_S}s "
+                "and was cancelled. Try a narrower task or split it up."
+            )
         finally:
             await child.stop()
 
