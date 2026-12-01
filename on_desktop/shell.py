@@ -64,7 +64,17 @@ def SidebarView(
         if usage is None
         else max(0.0, min(1.0, float(usage.get("ratio", 0.0))))
     )
-    usage_text = "No usage yet" if usage is None else f"{ratio * 100:.0f}%"
+    if usage is None:
+        usage_text = "No usage yet"
+        token_text = ""
+    else:
+        # Character-based fallback, not a provider measurement: mark it so the
+        # number is never mistaken for exact usage.
+        prefix = "≈" if usage.get("estimated") else ""
+        used = int(usage.get("context_tokens", 0))
+        window = int(usage.get("window", 0))
+        usage_text = f"{prefix}{ratio * 100:.0f}%"
+        token_text = f"{prefix}{used:,} / {window:,} tokens"
     return ft.Container(
         width=SIDEBAR_WIDTH,
         bgcolor=palette.sidebar,
@@ -197,6 +207,12 @@ def SidebarView(
                                 color=palette.accent,
                                 bgcolor=palette.border,
                                 border_radius=2,
+                            ),
+                            ft.Text(
+                                token_text,
+                                size=10,
+                                color=palette.text_tertiary,
+                                visible=bool(token_text),
                             ),
                             ft.Row(
                                 [

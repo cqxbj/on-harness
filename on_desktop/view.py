@@ -676,6 +676,17 @@ def ItemView(
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
     if isinstance(item, NoteItem):
+        # Long or multi-line notices (e.g. a compaction summary) read better as
+        # a left-aligned block; short notices stay a small centered pill.
+        if "\n" in item.text or len(item.text) > 100:
+            return ft.Container(
+                content=ft.Text(item.text, size=12, color=palette.text_secondary),
+                bgcolor=palette.surface,
+                border=ft.Border.all(1, palette.border),
+                border_radius=9,
+                padding=ft.Padding.all(12),
+                margin=ft.Margin.symmetric(vertical=6),
+            )
         return ft.Row(
             [
                 ft.Container(

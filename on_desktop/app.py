@@ -34,7 +34,6 @@ from on_core.session import (
     SessionRuntime,
     UsageSnapshot,
     create_on_session,
-    format_compaction_result,
 )
 
 from .config import (
@@ -145,7 +144,14 @@ class DesktopHost:
             agent_names=view.agent_names,
             agent_name=view.agent_name,
             effort=view.reasoning_effort,
-            usage=self.session.context_usage(),
+            # Hide usage until the conversation starts: before the first message
+            # there is no real usage, only the system-prompt estimate, which would
+            # otherwise show a token count before the user has said anything.
+            usage=(
+                self.session.context_usage()
+                if self._conversation_title is not None
+                else None
+            ),
             title=self._conversation_title or "New conversation",
             shell_backend=view.shell_backend,
         )
@@ -210,6 +216,7 @@ class DesktopHost:
                 )
             ),
             on_note=lambda text: self._event(add_note, text),
+            on_usage=lambda: self._push(usage=self.session.context_usage()),
         )
 
     async def _on_tool(
@@ -313,7 +320,9 @@ class DesktopHost:
         self._set_busy(True)
         self._event(add_note, "Compacting context…")
         try:
-            result = await self.session.compact_now()
+            # compact_now emits the result note itself (success / failure /
+            # nothing-to-compact) through on_note, so the UI only displays strings.
+            await self.session.compact_now()
         except asyncio.CancelledError:
             # History is replaced only after a successful summary, so a
             # cancelled compaction leaves the conversation untouched.
@@ -323,10 +332,6 @@ class DesktopHost:
             self._event(
                 add_note,
                 f"Context compaction failed: {type(exc).__name__}: {exc}",
-            )
-        else:
-            self._event(
-                add_note, format_compaction_result(result) or "Nothing to compact"
             )
         finally:
             self._set_busy(False)
