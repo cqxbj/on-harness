@@ -13,14 +13,16 @@ Names, parameters, and output style follow OpenCode's core tool set.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import fnmatch
 import inspect
 import os
 import re
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Iterator, Protocol
+from typing import Awaitable, BinaryIO, Callable, Iterator, Protocol
 
 from .agent import ToolRisk
 from .shell.executor import LocalShellExecutor, ShellBackend, ShellExecutor
@@ -31,25 +33,54 @@ from .skills import (
     skill_structure,
 )
 
-MAX_OUTPUT_CHARS = 30_000
+# Model-facing cap applied to every tool result (head 70% + tail 30% plus a
+# marker). 60k fits build/test logs; per-tool overrides remain possible via
+# Tool.max_output_chars, but every built-in tool now shares this budget.
+MAX_OUTPUT_CHARS = 60_000
 SKILL_FILE_MAX_BYTES = 1_000_000  # bound a single bundled-file read
 # Leave room for headers and continuation notices so the dispatcher's
 # MAX_OUTPUT_CHARS truncation never cuts a skill page.
 SKILL_FILE_MAX_PAGE_CHARS = MAX_OUTPUT_CHARS - 6_000
 SHELL_TIMEOUT_MS = 120_000
 SHELL_TIMEOUT_MAX_MS = 600_000
-# Shell keeps a larger model-facing budget than other tools: build/test logs
-# need more context. The marker must fit in the difference so the generic
-# dispatcher truncation never cuts the result again.
-SHELL_MAX_CHARS = 60_000
+# Shell pages its own result so its single truncation marker fits under the
+# shared model-facing budget (MAX_OUTPUT_CHARS = 60k): 40k + 18k + marker <
+# 60k, so the dispatcher's generic truncation never cuts a shell result again.
 SHELL_HEAD_CHARS = 40_000
 SHELL_TAIL_CHARS = 18_000
 # Shared by `read` and the skill tool's file mode: one page of lines/entries.
-READ_DEFAULT_LIMIT = 2_000
+READ_DEFAULT_LIMIT = 5_000
 READ_MAX_LINE_CHARS = 2_000  # truncate long lines in read to protect context
+# One page is bounded by BOTH a line count and a character budget:
+# - the line count lets short-line files (logs, lists) page further per call;
+# - the character budget keeps memory and the model-facing size constant when
+#   lines are long, so a big limit cannot blow up memory before the
+#   dispatcher cap applies. The budget leaves room for the header and the
+#   continuation hint, so a read result is always under MAX_OUTPUT_CHARS and
+#   the dispatcher's generic truncation never cuts it.
+READ_MAX_LIMIT = 10_000
+READ_PAGE_CHARS = MAX_OUTPUT_CHARS - 2_000
+# Streaming read chunk. Large enough to keep syscall overhead low, small
+# enough that a cancelled scan notices quickly.
+_READ_CHUNK = 64 * 1024
+# Lines are split on CRLF, lone CR, or LF - the separators str.splitlines()
+# recognizes for real-world text files. Exotic Unicode separators (U+2028,
+# U+0085, ...) are not recognized by the byte-streaming reader.
+_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
 GREP_MAX_LINE_CHARS = 300  # truncate long grep previews
+# Search budget per line. Lines longer than this are matched only up to the
+# cap and the file is reported as "partially searched": silently missing the
+# tail of a giant line would make "No matches found" a lie, while reading it
+# whole would blow memory. 1M characters costs at most ~4 MB (4 bytes/char) -
+# a constant, independent of file size.
+GREP_MAX_SEARCH_LINE_CHARS = 1_048_576
+# Paths listed in a skip/partial note before it summarizes with "…".
+_NOTE_PATH_LIMIT = 5
 GLOB_DEFAULT_LIMIT = 100  # default max files returned by glob
+# A result page never needs more than this; larger requests are clamped so a
+# huge tree cannot fill memory with matching paths (same policy as read).
+GLOB_MAX_LIMIT = 10_000
 
 
 @dataclass
@@ -110,12 +141,211 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
 # ---- read -----------------------------------------------------------------
 
 
+class _ScanCancelled(Exception):
+    """Internal signal: the turn was cancelled; stop the streaming scan.
+
+    Raised inside streaming generators and swallowed by the tool function,
+    which then returns whatever it selected so far with an explicit notice.
+    A public exception would turn a cancelled turn into an ``Error:`` tool
+    result, which is not what a user-initiated Stop means.
+    """
+
+
+class _BinaryFile(Exception):
+    """Internal signal: a consumed chunk contained NUL, so the file is binary.
+
+    Readers decide what that means: ``read`` turns it into the public
+    "Cannot read binary file" error, while ``grep`` skips the file and counts
+    it in the result instead of aborting the whole search.
+    """
+
+
+def _iter_file_lines(
+    handle: BinaryIO,
+    scan_cancel: threading.Event | None = None,
+    *,
+    max_chars: int = READ_MAX_LINE_CHARS,
+) -> Iterator[tuple[str, bool]]:
+    """Yield ``(text, oversized)`` per line without loading the whole file.
+
+    Memory stays constant regardless of file size:
+
+    - bytes are read in ``_READ_CHUNK`` pieces and decoded incrementally, so
+      a multi-GB file never exists as one byte string;
+    - at most ``max_chars`` characters of the current line are retained; the
+      rest is counted and dropped (``oversized`` says so). A single line of
+      1 GB therefore costs one chunk plus one capped line, not 1 GB;
+    - only the current line is buffered, never the whole file.
+
+    ``max_chars`` is the retention budget: ``read`` uses the display cap
+    (2000), ``grep`` uses a much larger search cap so matching still sees
+    most of a long line. Either way the budget is a constant.
+
+    Line separators: CRLF, lone CR, and LF (the common subset of
+    ``str.splitlines()``). A trailing ``"\\r"`` is held back until the next
+    chunk (or EOF), because it may be the first half of a CRLF split across a
+    chunk boundary.
+
+    Binary detection covers the bytes actually read: a NUL in any consumed
+    chunk raises ``_BinaryFile``. Bytes after the caller stops reading are not
+    inspected, which is the price of not reading the whole file.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    # A "\r" seen at the end of a decoded chunk. It may pair with the next
+    # chunk's leading "\n" (CRLF) or stand alone (lone CR); only the next
+    # chunk can tell.
+    pending_cr = ""
+    line: list[str] = []  # retained characters of the current line
+    line_chars = 0  # characters seen in this line (retained + dropped)
+    oversized = False  # this line had more than READ_MAX_LINE_CHARS chars
+    started = False  # any character since the last terminator
+
+    def take(text: str) -> None:
+        """Append text to the current line, honoring the retention cap."""
+        nonlocal line_chars, oversized, started
+        if not text:
+            return
+        started = True
+        if line_chars >= max_chars:
+            # Cap already reached: keep scanning for the terminator but never
+            # grow the line again.
+            oversized = True
+            return
+        keep = max_chars - line_chars
+        if len(text) > keep:
+            oversized = True
+            text = text[:keep]
+        line.append(text)
+        line_chars += len(text)
+
+    while True:
+        chunk = handle.read(_READ_CHUNK)
+        if not chunk:
+            break
+        if scan_cancel is not None and scan_cancel.is_set():
+            raise _ScanCancelled
+        if b"\x00" in chunk:
+            raise _BinaryFile
+        text = pending_cr + decoder.decode(chunk)
+        pending_cr = ""
+        if text.endswith("\r"):
+            # Hold the CR until the next chunk proves CRLF vs lone CR.
+            pending_cr, text = "\r", text[:-1]
+        position = 0
+        for match in _NEWLINE_RE.finditer(text):
+            take(text[position : match.start()])
+            yield "".join(line), oversized
+            line, line_chars, oversized, started = [], 0, False, False
+            position = match.end()
+        take(text[position:])
+
+    # EOF. A held CR is a lone trailing CR: it terminates the last line, the
+    # same way str.splitlines() treats "a\r".
+    if pending_cr:
+        yield "".join(line), oversized
+        line, line_chars, oversized, started = [], 0, False, False
+    # Flush the incremental decoder: it may still hold an incomplete UTF-8
+    # sequence, which decodes to a replacement character.
+    take(decoder.decode(b"", final=True))
+    if started:
+        # A file that does not end in a separator has a final unsaved line;
+        # a file ending in a separator has nothing after it (splitlines()
+        # semantics: "a\n" is one line, not two).
+        yield "".join(line), oversized
+
+
+def _read_file_page(
+    target: Path,
+    offset: int,
+    limit: int,
+    scan_cancel: threading.Event | None,
+) -> str:
+    """Stream one page of a file.
+
+    Reads only up to ``offset + limit`` lines plus one look-ahead line: the
+    look-ahead proves whether the file continues, so the "continue with
+    offset" hint stays exact without counting the whole file. Offsets are
+    skipped without storing skipped lines (time, not memory).
+
+    The offset-out-of-range error is the one path that reads to EOF: its
+    message reports the total line count, which the old whole-file
+    implementation could know for free.
+    """
+    selected: list[tuple[int, str, bool]] = []
+    lines_seen = 0
+    has_more = False
+    cancelled = False
+    # Characters already reserved for rendered lines. Bounding this (not just
+    # the line count) keeps memory and the model-facing size constant even
+    # when a page would hold many long lines.
+    used = 0
+
+    try:
+        with target.open("rb") as handle:
+            for number, (line, oversized) in enumerate(
+                _iter_file_lines(handle, scan_cancel), start=1
+            ):
+                lines_seen = number
+                if number < offset:
+                    continue
+                # Rendered cost of this line: "N: " prefix, the text, the
+                # ellipsis the display layer may add, and the newline.
+                cost = len(str(number)) + 2 + len(line) + 1 + 1
+                if len(selected) >= limit or used + cost > READ_PAGE_CHARS:
+                    # This line exists but does not fit: the file continues.
+                    has_more = True
+                    break
+                selected.append((number, line, oversized))
+                used += cost
+    except _ScanCancelled:
+        cancelled = True
+    except _BinaryFile:
+        # read treats binary input as an error; grep skips and counts it.
+        raise ValueError(f"Cannot read binary file: {target}") from None
+
+    if not cancelled:
+        if lines_seen == 0:
+            if offset > 1:
+                raise ValueError(f"Offset out of range: {target} has 0 lines")
+            return f"Read file {target}, 0 lines"
+        if not has_more and offset > lines_seen:
+            # The read reached EOF, so lines_seen is the true total.
+            raise ValueError(
+                f"Offset out of range: {target} has {lines_seen} lines"
+            )
+
+    body: list[str] = []
+    if selected:
+        end = offset + len(selected) - 1
+        body.append(f"Read file {target}, lines {offset}-{end}")
+        for number, line, oversized in selected:
+            if oversized:
+                # The reader capped this line; the ellipsis tells the model
+                # the visible text is a prefix, not the whole line.
+                line = line[:READ_MAX_LINE_CHARS] + "…"
+            body.append(f"{number}: {line}")
+    if has_more:
+        body.append(
+            f"[Output truncated. Continue reading with offset: "
+            f"{offset + len(selected)}]"
+        )
+    if cancelled:
+        body.append("[Read stopped: cancellation requested]")
+    return "\n".join(body)
+
+
 def read_file(
-    path: str, offset: int = 1, limit: int = READ_DEFAULT_LIMIT
+    path: str,
+    offset: int = 1,
+    limit: int = READ_DEFAULT_LIMIT,
+    *,
+    scan_cancel: threading.Event | None = None,
 ) -> str:
     """Read a file or directory.
 
     Files return `line: content`; directories return a paged entry list.
+    File reads stream: memory is bounded by the page size and the per-line
+    cap, not by the file size. ``limit`` is clamped to ``READ_MAX_LIMIT``.
     """
     if isinstance(offset, bool) or not isinstance(offset, int):
         raise ValueError("offset must be an integer")
@@ -125,34 +355,16 @@ def read_file(
         raise ValueError("offset must be >= 1")
     if limit < 1:
         raise ValueError("limit must be >= 1")
+    # Clamp instead of failing, matching the shell timeout policy: the model
+    # may ask for more than the output cap can ever show.
+    limit = min(limit, READ_MAX_LIMIT)
 
     target = _absolute(path)
     if target.is_dir():
         return _read_directory(target, offset, limit)
     if not target.is_file():
         raise FileNotFoundError(f"File not found: {target}")
-
-    data = target.read_bytes()
-    if b"\x00" in data:
-        raise ValueError(f"Cannot read binary file: {target}")
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    if not lines:
-        if offset > 1:
-            raise ValueError(f"Offset out of range: {target} has 0 lines")
-        return f"Read file {target}, 0 lines"
-    if offset > len(lines):
-        raise ValueError(f"Offset out of range: {target} has {len(lines)} lines")
-
-    selected = lines[offset - 1 : offset - 1 + limit]
-    end = offset + len(selected) - 1
-    body = [f"Read file {target}, lines {offset}-{end}"]
-    for number, line in enumerate(selected, start=offset):
-        if len(line) > READ_MAX_LINE_CHARS:
-            line = line[:READ_MAX_LINE_CHARS] + "…"
-        body.append(f"{number}: {line}")
-    if end < len(lines):
-        body.append(f"[Output truncated. Continue reading with offset: {end + 1}]")
-    return "\n".join(body)
+    return _read_file_page(target, offset, limit, scan_cancel)
 
 
 def _read_directory(target: Path, offset: int, limit: int) -> str:
@@ -164,11 +376,21 @@ def _read_directory(target: Path, offset: int, limit: int) -> str:
     if offset > len(entries):
         raise ValueError(f"Offset out of range: {target} has {len(entries)} entries")
 
-    selected = entries[offset - 1 : offset - 1 + limit]
-    end = offset + len(selected) - 1
+    page: list[str] = []
+    used = 0
+    for entry in entries[offset - 1 : offset - 1 + limit]:
+        line = f"{entry}/" if entry.is_dir() else str(entry)
+        # Same character budget as file pages: a directory of long paths must
+        # not build an unbounded result before the dispatcher cap applies.
+        # The first entry is always kept so a page can never come back empty
+        # while entries remain.
+        if page and used + len(line) + 1 > READ_PAGE_CHARS:
+            break
+        page.append(line)
+        used += len(line) + 1
+    end = offset + len(page) - 1
     body = [f"Read directory {target}, entries {offset}-{end}"]
-    for entry in selected:
-        body.append(f"{entry}/" if entry.is_dir() else str(entry))
+    body.extend(page)
     if end < len(entries):
         body.append(f"[Output truncated. Continue reading with offset: {end + 1}]")
     return "\n".join(body)
@@ -198,9 +420,10 @@ READ_TOOL = Tool(
             "limit": {
                 "type": "integer",
                 "minimum": 1,
+                "maximum": READ_MAX_LIMIT,
                 "description": (
                     "Maximum lines/entries to return "
-                    f"(default {READ_DEFAULT_LIMIT})"
+                    f"(default {READ_DEFAULT_LIMIT}, max {READ_MAX_LIMIT})"
                 ),
             },
         },
@@ -232,13 +455,125 @@ def _validate_glob_pattern(pattern: str) -> None:
         )
 
 
+def _glob_match(
+    path_parts: tuple[str, ...],
+    pattern_parts: tuple[str, ...],
+) -> bool:
+    """Match path segments against glob pattern segments.
+
+    ``**`` matches zero or more whole segments; every other segment uses
+    fnmatchcase. Segment-by-segment matching matters: fnmatch on a whole
+    path would let ``*`` cross "/" boundaries and silently change the
+    pattern's meaning. Memoized because several ``**`` in one pattern would
+    otherwise backtrack exponentially on deep trees.
+    """
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if j == len(pattern_parts):
+            result = i == len(path_parts)
+        elif pattern_parts[j] == "**":
+            # Zero segments: "**/*.py" matches a top-level "main.py".
+            # One or more: consume a segment and stay on "**".
+            result = match(i, j + 1) or (
+                i < len(path_parts) and match(i + 1, j)
+            )
+        elif i == len(path_parts):
+            result = False
+        else:
+            result = fnmatch.fnmatchcase(
+                path_parts[i], pattern_parts[j]
+            ) and match(i + 1, j + 1)
+        memo[key] = result
+        return result
+
+    return match(0, 0)
+
+
+def _glob_walk(
+    base: Path,
+    pattern_parts: tuple[str, ...],
+    hidden: bool,
+    limit: int,
+    scan_cancel: threading.Event | None,
+) -> tuple[list[str], bool, bool]:
+    """Walk once, matching files as they are found; stop at the limit.
+
+    The old implementation materialized and globally sorted every match
+    before applying ``limit``, so the limit never reduced the work. Here
+    traversal prunes hidden directories before descending and stops as soon
+    as the page is full; memory is bounded by ``limit`` and the tree depth.
+
+    Symlinked directories are followed to preserve the contract that an
+    explicitly linked directory is searchable. An (st_dev, st_ino) visited
+    set breaks cycles; two links to the same directory are searched once,
+    the price of cycle safety.
+    """
+    results: list[str] = []
+    visited: set[tuple[int, int]] = set()
+    truncated = False
+    cancelled = False
+
+    for dirpath, dirnames, filenames in os.walk(
+        base, topdown=True, followlinks=True
+    ):
+        if scan_cancel is not None and scan_cancel.is_set():
+            cancelled = True
+            break
+        root = Path(dirpath)
+        try:
+            stat = root.stat()
+        except OSError:
+            # Unreadable directory: do not descend, keep searching the rest.
+            dirnames[:] = []
+            continue
+        key = (stat.st_dev, stat.st_ino)
+        if key in visited:
+            # A symlink led back to a directory already being searched.
+            dirnames[:] = []
+            continue
+        visited.add(key)
+
+        # Prune before descending: hidden directories are never walked at
+        # all, unlike the old glob-then-filter order.
+        dirnames[:] = sorted(
+            name for name in dirnames if hidden or not name.startswith(".")
+        )
+        relative = root.relative_to(base).parts
+        for name in sorted(filenames):
+            if not hidden and name.startswith("."):
+                continue
+            if not _glob_match(relative + (name,), pattern_parts):
+                continue
+            # os.walk puts non-directory entries in filenames, including
+            # broken symlinks and FIFOs; the old tool returned regular files
+            # only, so keep that contract.
+            if not (root / name).is_file():
+                continue
+            results.append(str(root / name))
+            if len(results) >= limit:
+                truncated = True
+                return results, truncated, cancelled
+    return results, truncated, cancelled
+
+
 def find_files(
     pattern: str,
     path: str,
     hidden: bool = False,
     limit: int = GLOB_DEFAULT_LIMIT,
+    *,
+    scan_cancel: threading.Event | None = None,
 ) -> str:
-    """Find files by glob pattern and return absolute paths."""
+    """Find files by glob pattern and return absolute paths.
+
+    Traversal streams: matches are emitted while walking and the search
+    stops at ``limit``, so cost scales with what is returned, not with the
+    size of the tree.
+    """
     if not isinstance(pattern, str):
         raise ValueError("pattern must be a string")
     if not pattern:
@@ -250,29 +585,24 @@ def find_files(
         raise ValueError("limit must be an integer")
     if limit < 1:
         raise ValueError("limit must be >= 1")
+    # Clamp instead of failing (same policy as read's limit).
+    limit = min(limit, GLOB_MAX_LIMIT)
 
     base = _absolute(path)
     if not base.is_dir():
         raise NotADirectoryError(f"{base} is not a directory")
-    try:
-        targets = sorted(base.glob(pattern), key=str)
-    except (ValueError, NotImplementedError) as exc:
-        raise ValueError(f"Invalid glob pattern: {pattern} ({exc})") from exc
 
-    results: list[str] = []
-    truncated = False
-    for target in targets:
-        if not target.is_file() or not target.is_relative_to(base):
-            continue
-        if not hidden and any(
-            part.startswith(".") for part in target.relative_to(base).parts
-        ):
-            continue
-        results.append(str(target))
-        if len(results) >= limit:
-            truncated = True
-            break
+    pattern_parts = tuple(part for part in pattern.split("/") if part)
+    results, truncated, cancelled = _glob_walk(
+        base, pattern_parts, hidden, limit, scan_cancel
+    )
 
+    if cancelled:
+        if not results:
+            return "[Search stopped: cancellation requested]"
+        return "\n".join(
+            [*results, "[Search stopped: cancellation requested]"]
+        )
     if not results:
         return "No files found"
     output = "\n".join(results)
@@ -309,9 +639,10 @@ GLOB_TOOL = Tool(
             "limit": {
                 "type": "integer",
                 "minimum": 1,
+                "maximum": GLOB_MAX_LIMIT,
                 "description": (
                     "Maximum number of files to return "
-                    f"(default {GLOB_DEFAULT_LIMIT})"
+                    f"(default {GLOB_DEFAULT_LIMIT}, max {GLOB_MAX_LIMIT})"
                 ),
             },
         },
@@ -346,12 +677,15 @@ def _iter_files(base: Path, include_hidden: bool = False) -> Iterator[Path]:
             yield Path(dirpath) / name
 
 
-def _read_text(path: Path) -> str | None:
-    """Read UTF-8 text; return None for binary files (containing a NUL byte)."""
-    data = path.read_bytes()
-    if b"\x00" in data:
-        return None
-    return data.decode("utf-8", errors="replace")
+def _files_label(count: int) -> str:
+    """Singular/plural noun for result notes."""
+    return "file" if count == 1 else "files"
+
+
+def _note_paths(paths: list[str]) -> str:
+    """Format a bounded path list for skip/partial notes."""
+    shown = ", ".join(paths[:_NOTE_PATH_LIMIT])
+    return shown + (" …" if len(paths) > _NOTE_PATH_LIMIT else "")
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -381,8 +715,17 @@ def grep_files(
     literal: bool = False,
     caseSensitive: bool = True,
     limit: int = GREP_DEFAULT_LIMIT,
+    *,
+    scan_cancel: threading.Event | None = None,
 ) -> str:
-    """Search file contents and return `Line N: text` grouped by file."""
+    """Search file contents and return `Line N: text` grouped by file.
+
+    Files are scanned as a stream: memory is bounded by the per-line search
+    cap and never by file size, so large files are searched rather than
+    skipped. Everything that could not be searched completely (binary files,
+    unreadable files, lines over the search cap) is reported in the result -
+    a silent skip would turn "No matches found" into a half-truth.
+    """
     if not isinstance(pattern, str):
         raise ValueError("pattern must be a string")
     if not pattern:
@@ -411,6 +754,11 @@ def grep_files(
     include_patterns = _expand_braces(include) if include else []
     matches: list[tuple[str, int, str]] = []
     truncated = False
+    cancelled = False
+    binary_skipped = 0
+    unreadable: list[str] = []
+    partial: list[str] = []
+    partial_seen: set[str] = set()
 
     for target in _iter_files(base):
         if include_patterns:
@@ -423,27 +771,82 @@ def grep_files(
                 for pattern in include_patterns
             ):
                 continue
+        target_path = str(target)
+        # Buffer this file's matches until the scan finishes: a file that
+        # turns out binary must contribute none (same as the old whole-file
+        # NUL check), and an unreadable tail discards nothing already shown.
+        file_matches: list[tuple[int, str]] = []
         try:
-            text = _read_text(target)
+            with target.open("rb") as handle:
+                for lineno, (line, oversized) in enumerate(
+                    _iter_file_lines(
+                        handle,
+                        scan_cancel,
+                        max_chars=GREP_MAX_SEARCH_LINE_CHARS,
+                    ),
+                    start=1,
+                ):
+                    if oversized and target_path not in partial_seen:
+                        # The line was cut at the search cap; a match past
+                        # the cap is invisible, so the file is partial.
+                        partial_seen.add(target_path)
+                        partial.append(target_path)
+                    if not regex.search(line):
+                        continue
+                    shown = line.rstrip()
+                    if len(shown) > GREP_MAX_LINE_CHARS:
+                        shown = shown[:GREP_MAX_LINE_CHARS] + "…"
+                    file_matches.append((lineno, shown))
+                    if len(matches) + len(file_matches) >= limit:
+                        truncated = True
+                        break
+        except _BinaryFile:
+            # Binary files contribute no matches; the count tells the model
+            # they were not searched (paths would be noise: images, archives).
+            binary_skipped += 1
+            continue
         except OSError:
+            unreadable.append(target_path)
             continue
-        if text is None:
-            continue
-
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if not regex.search(line):
-                continue
-            shown = line.rstrip()
-            if len(shown) > GREP_MAX_LINE_CHARS:
-                shown = shown[:GREP_MAX_LINE_CHARS] + "…"
-            matches.append((str(target), lineno, shown))
-            if len(matches) >= limit:
-                truncated = True
-                break
+        except _ScanCancelled:
+            matches.extend(
+                (target_path, lineno, shown) for lineno, shown in file_matches
+            )
+            cancelled = True
+            break
+        matches.extend(
+            (target_path, lineno, shown) for lineno, shown in file_matches
+        )
         if truncated:
             break
 
+    notes: list[str] = []
+    if binary_skipped:
+        notes.append(
+            f"(Skipped {binary_skipped} binary "
+            f"{_files_label(binary_skipped)}.)"
+        )
+    if unreadable:
+        notes.append(
+            f"(Skipped {len(unreadable)} unreadable "
+            f"{_files_label(len(unreadable))}: {_note_paths(unreadable)})"
+        )
+    if partial:
+        notes.append(
+            f"(Partially searched {len(partial)} "
+            f"{_files_label(len(partial))} with a line over "
+            f"{GREP_MAX_SEARCH_LINE_CHARS:,} chars: {_note_paths(partial)})"
+        )
+    if cancelled:
+        notes.append("[Search stopped: cancellation requested]")
+
     if not matches:
+        if cancelled:
+            # "No matches found" would claim a complete search that did not
+            # happen; the stop notice is the truthful summary.
+            return "[Search stopped: cancellation requested]"
+        if notes:
+            return "\n".join(["No matches found", *notes])
         return "No matches found"
 
     lines = [f"Found {len(matches)} matches"]
@@ -461,6 +864,9 @@ def grep_files(
             f"(Results are truncated: showing first {limit} results. "
             "Consider using a more specific path or pattern.)"
         )
+    if notes:
+        lines.append("")
+        lines.extend(notes)
     return "\n".join(lines)
 
 
@@ -470,7 +876,9 @@ GREP_TOOL = Tool(
         "Search file contents and return `Line N: text` grouped by file. "
         "pattern is a regex by default; set literal=true for plain text. "
         "include filters file names, caseSensitive controls case, and limit "
-        "caps matches. Prefer this over shell grep / rg."
+        "caps matches. Files are streamed; binary/unreadable files and lines "
+        "over the search cap are reported in the result. "
+        "Prefer this over shell grep / rg."
     ),
     parameters={
         "type": "object",
@@ -749,7 +1157,7 @@ async def run_shell(
     output = result.output.rstrip()
     if result.truncated:
         # One honest marker: the executor counted the bytes it had to drop,
-        # and head+tail+marker stays under SHELL_MAX_CHARS so the dispatcher
+        # and head+tail+marker stays under MAX_OUTPUT_CHARS so the dispatcher
         # cap never truncates this a second time.
         marker = (
             f"... (output truncated: {result.omitted_bytes} bytes omitted; "
@@ -810,7 +1218,6 @@ SHELL_TOOL = Tool(
     },
     func=run_shell,
     risk=ToolRisk.HIGH,
-    max_output_chars=SHELL_MAX_CHARS,
 )
 
 
