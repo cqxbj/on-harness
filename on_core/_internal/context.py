@@ -122,7 +122,7 @@ def agent_status_message(body: str) -> UserMessage:
     }
 
 
-def is_agent_status_message(message: ChatMessage) -> bool:
+def _is_agent_status_message(message: ChatMessage) -> bool:
     """Whether a message is the per-turn environment/policy metadata."""
     content = message.get("content")
     return (
@@ -134,7 +134,7 @@ def is_agent_status_message(message: ChatMessage) -> bool:
 
 def has_agent_status(context: Context) -> bool:
     return any(
-        is_agent_status_message(message) for message in context.messages
+        _is_agent_status_message(message) for message in context.messages
     )
 
 
@@ -154,9 +154,13 @@ def update_limits(
         context.compact_at_percent = compact_at_percent
 
 
-def context_tokens(context: Context) -> int:
-    """Tokens the latest measured context occupies: request input + its output."""
-    return context.last_prompt_tokens + context.last_completion_tokens
+# ===========================================================================
+# Token accounting
+# ===========================================================================
+#
+# _effective_context_tokens is the single number policy (needs_compaction /
+# hard stop) and the UI (usage) act on: measured usage (input + output) when
+# the provider reports it, else the _estimate_* character-heuristic fallback.
 
 
 def record_usage(context: Context, usage: dict[str, int] | None) -> None:
@@ -176,21 +180,76 @@ def clear_usage(context: Context) -> None:
     context.last_usage_available = False
 
 
+# --- Estimation ladder: string -> message -> whole history (pure, no state) ---
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough token count of one string: ASCII ~4 chars/token, the rest ~1.
+
+    Only a floor for context management: whenever the provider reports usage,
+    the measurement wins (see _effective_context_tokens).
+    """
+    ascii_chars = sum(1 for char in text if ord(char) < 128)
+    return (ascii_chars + 3) // 4 + (len(text) - ascii_chars)
+
+
+# Per-message protocol overhead (role tags, separators) that content length
+# does not capture. Conservative; only used when usage is unavailable.
+MESSAGE_OVERHEAD_TOKENS = 4
+
+
+def _effective_context_tokens(context: Context) -> int:
+    """The token count policy and UI act on: measured usage, else the estimate.
+
+    Measured always wins (input + output of the latest request). Without it
+    (an endpoint that omits usage, or the state right after a connection
+    change or compaction), fall back to a message-length estimate so
+    compaction and the hard stop stay alive. Each message contributes its
+    content, tool-call name/arguments, and reasoning, plus a fixed protocol
+    overhead; _estimate_tokens is the shared string heuristic.
+    """
+    # Measured: the provider's own count for the latest request always wins.
+    if context.last_usage_available:
+        return context.last_prompt_tokens + context.last_completion_tokens
+
+    # Estimated fallback: sum every message in the history.
+    total = 0
+    for message in context.messages:
+        # Fixed per-message protocol overhead (role tags, separators).
+        total += MESSAGE_OVERHEAD_TOKENS
+
+        # Text content (None for a tool_calls-only reply).
+        content = message.get("content")
+        if isinstance(content, str):
+            total += _estimate_tokens(content)
+
+        # Tool calls: both the function name and its JSON arguments.
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            total += _estimate_tokens(function.get("name") or "")
+            total += _estimate_tokens(function.get("arguments") or "")
+
+        # Reasoning trace, when the endpoint replays it (e.g. DeepSeek).
+        reasoning = message.get("reasoning_content")
+        if isinstance(reasoning, str):
+            total += _estimate_tokens(reasoning)
+    return total
+
+
 class UsageSnapshot(TypedDict):
-    """Measured context usage for the UI."""
+    """Context usage for the UI: measured when the provider reports it."""
 
     prompt_tokens: int
     completion_tokens: int
     context_tokens: int
     window: int
     ratio: float
+    estimated: bool
 
 
-def usage(context: Context) -> UsageSnapshot | None:
-    """Usage snapshot for the UI, or None when the endpoint omits usage."""
-    if not context.last_usage_available:
-        return None
-    used = context_tokens(context)
+def usage(context: Context) -> UsageSnapshot:
+    """Usage snapshot for the UI; reuses _effective_context_tokens."""
+    used = _effective_context_tokens(context)
     ratio = used / context.context_window if context.context_window > 0 else 0.0
     return {
         "prompt_tokens": context.last_prompt_tokens,
@@ -198,6 +257,7 @@ def usage(context: Context) -> UsageSnapshot | None:
         "context_tokens": used,
         "window": context.context_window,
         "ratio": ratio,
+        "estimated": not context.last_usage_available,
     }
 
 
@@ -215,18 +275,6 @@ NoteSink = Callable[[str], None]
 
 # Prefix marking the synthetic summary message, so it is never re-summarized.
 SUMMARY_HEADER = "[Summary of earlier conversation — compacted to save context]"
-# Prefix marking a pruned tool result, so it is never pruned twice.
-PRUNED_TOOL_HEADER = "[Older tool result omitted to save context"
-
-
-def _estimate_tokens(text: str) -> int:
-    """Rough token count of one string: ASCII ~4 chars/token, the rest ~1 char/token.
-
-    Used only to estimate how much replaced tool result content frees, never to
-    estimate a whole prompt: the measurement always stays the provider's usage.
-    """
-    ascii_chars = sum(1 for char in text if ord(char) < 128)
-    return (ascii_chars + 3) // 4 + (len(text) - ascii_chars)
 
 
 class ContextLimitReached(RuntimeError):
@@ -239,43 +287,30 @@ class CompactionResult:
 
     summarized_messages: int = 0
     error: str | None = None
+    # The generated summary text on success, so the host can display what the
+    # earlier conversation was compacted into (None on failure / no-op).
+    summary: str | None = None
 
     @property
     def changed(self) -> bool:
         return self.summarized_messages > 0
 
 
-@dataclass
-class PruneResult:
-    """What one tool-result pruning pass changed."""
-
-    pruned_messages: int = 0
-    saved_estimate: int = 0
-
-    @property
-    def changed(self) -> bool:
-        return self.pruned_messages > 0
-
-
 def format_compaction_result(result: CompactionResult) -> str:
-    """Human-readable result for the frontend; empty when nothing changed."""
+    """The full note for the frontend; empty when nothing changed.
+
+    On success the headline is followed by the summary body (multi-line, so the
+    UI renders it as a block); callers emit this string as-is.
+    """
     if result.error:
         return f"Context compaction failed: {result.error}"
     if not result.summarized_messages:
         return ""
     label = "message" if result.summarized_messages == 1 else "messages"
-    return f"Context compacted: summarized {result.summarized_messages} earlier {label}"
-
-
-def format_prune_result(result: PruneResult) -> str:
-    """Human-readable result for the frontend; empty when nothing changed."""
-    if not result.pruned_messages:
-        return ""
-    label = "result" if result.pruned_messages == 1 else "results"
-    return (
-        f"Context pruned: omitted {result.pruned_messages} older tool {label} "
-        f"(~{result.saved_estimate:,} tokens)"
-    )
+    headline = f"Context compacted: summarized {result.summarized_messages} earlier {label}"
+    if result.summary:
+        return f"{headline}\n\n{result.summary}"
+    return headline
 
 
 def _over(context: Context, tokens: int, percent: int) -> bool:
@@ -286,49 +321,18 @@ def _over(context: Context, tokens: int, percent: int) -> bool:
     )
 
 
-def needs_compaction(context: Context, saved_estimate: int = 0) -> bool:
-    """Whether real usage, minus tokens freed by pruning, crossed the threshold."""
-    if not context.last_usage_available:
-        return False
+def needs_compaction(context: Context) -> bool:
+    """Whether effective usage crossed the compaction threshold.
+
+    Effective usage is the provider's measurement when available and the
+    message-length estimate otherwise, so endpoints that never report usage
+    still compact.
+    """
     return _over(
         context,
-        context_tokens(context) - saved_estimate,
+        _effective_context_tokens(context),
         context.compact_at_percent,
     )
-
-
-async def compact_if_needed(
-    context: Context,
-    llm_summary_request: LLMSummaryRequest,
-    compaction_prompt: str,
-    on_note: NoteSink | None = None,
-) -> None:
-    """Automatic compaction path: prune first, summarize only if still needed."""
-    pruned = PruneResult()
-    if needs_compaction(context):
-        pruned = prune_tool_results(context)
-        if pruned.changed and on_note is not None:
-            on_note(format_prune_result(pruned))
-
-        if needs_compaction(context, pruned.saved_estimate):
-            try:
-                result = await summarize_context(
-                    context,
-                    llm_summary_request,
-                    compaction_prompt,
-                )
-            except Exception as exc:  # defensive: compaction is best-effort
-                if on_note is not None:
-                    on_note(
-                        f"Context compaction failed: {type(exc).__name__}: {exc}"
-                    )
-            else:
-                if on_note is not None:
-                    note = format_compaction_result(result)
-                    if note:
-                        on_note(note)
-
-    ensure_context_limit(context, pruned.saved_estimate)
 
 
 async def summarize_context(
@@ -356,9 +360,9 @@ async def summarize_context(
     start = len(messages) - 1
     # A status belongs to the user message immediately before it. Keep the
     # pair together so compaction cannot drop the policy metadata.
-    if is_agent_status_message(messages[start]) and start > 0:
+    if _is_agent_status_message(messages[start]) and start > 0:
         previous = messages[start - 1]
-        if previous.get("role") == "user" and not is_agent_status_message(previous):
+        if previous.get("role") == "user" and not _is_agent_status_message(previous):
             start -= 1
 
     if messages[start].get("role") == "tool":
@@ -370,7 +374,7 @@ async def summarize_context(
             start = len(messages)
 
     old = messages[1:start]
-    if not old or all(is_summary_message(message) for message in old):
+    if not old or all(_is_summary_message(message) for message in old):
         return CompactionResult()
 
     system = messages[0]
@@ -383,7 +387,7 @@ async def summarize_context(
             await llm_summary_request(
                 [
                     {"role": "system", "content": compaction_prompt},
-                    {"role": "user", "content": summary_transcript(old)},
+                    {"role": "user", "content": _summary_transcript(old)},
                 ]
             )
         ).strip()
@@ -393,117 +397,40 @@ async def summarize_context(
     if not summary:
         return CompactionResult(error="the model returned an empty summary")
 
-    messages[:] = [system, summary_message(summary), *kept]
+    messages[:] = [system, _summary_message(summary), *kept]
     # The measurement described the old history; discard it until the next request.
     clear_usage(context)
-    return CompactionResult(summarized_messages=len(old))
+    return CompactionResult(summarized_messages=len(old), summary=summary)
 
 
-def ensure_context_limit(context: Context, saved_estimate: int = 0) -> None:
-    """Refuse the next request once usage reaches the hard stop."""
-    if context.last_usage_available and _over(
-        context,
-        context_tokens(context) - saved_estimate,
-        context.context_stop_percent,
-    ):
-        used = max(0, context_tokens(context) - saved_estimate)
-        percent = used * 100 // context.context_window
-        raise ContextLimitReached(
-            f"Context usage reached its {context.context_stop_percent}% hard stop "
-            f"({used}/{context.context_window} tokens, {percent}%); refusing to send "
-            "another request. Use Compact in the sidebar, raise context_window "
-            "in Settings, or start a new conversation to clear the session."
-        )
+def ensure_context_limit(context: Context) -> None:
+    """Refuse the next request once effective usage reaches the hard stop."""
+    used = _effective_context_tokens(context)
+    if not _over(context, used, context.context_stop_percent):
+        return
+    percent = used * 100 // context.context_window
+    basis = "" if context.last_usage_available else " (estimated from message length)"
+    raise ContextLimitReached(
+        f"Context usage reached its {context.context_stop_percent}% hard stop "
+        f"({used}/{context.context_window} tokens{basis}, {percent}%); refusing to "
+        "send another request. Use Compact in the sidebar, raise context_window "
+        "in Settings, or start a new conversation to clear the session."
+    )
 
 
-def _message_tool_calls(message: ChatMessage) -> list[ToolCall]:
-    """Tool calls on an assistant message; empty for every other role."""
-    if message["role"] != "assistant":
-        return []
-    return message.get("tool_calls") or []
-
-
-def prune_tool_results(context: Context) -> PruneResult:
-    """Replace older tool results with placeholders, keeping the newest round.
-
-    The newest tool round is left untouched so the model still sees what it
-    just did. Pruned content is gone (no external cache yet): the placeholder
-    tells the model to re-run the tool if it needs the output again.
-    """
-    messages = context.messages
-    if len(messages) <= 1:
-        return PruneResult()
-
-    # Protect the newest tool round: one assistant tool_calls message plus
-    # all of its tool results, so the model still sees what it just did.
-    # Without a round there is nothing older to prune; leave the history to
-    # summarization instead.
-    protected = 1
-    for index in range(len(messages) - 1, 0, -1):
-        message = messages[index]
-        if message["role"] == "assistant" and message.get("tool_calls"):
-            protected = index
-            break
-    if protected <= 1:
-        return PruneResult()
-
-    # 1. tool_call_id -> tool name, so placeholders read like "read (call_ab12)".
-    names: dict[str, str] = {}
-    for message in messages:
-        for call in _message_tool_calls(message):
-            call_id = call.get("id")
-            function = call.get("function")
-            name = function.get("name") if function else None
-            if call_id and name:
-                names[call_id] = name
-
-    # 2. Walk oldest first and replace each unprotected tool result.
-    pruned = 0
-    saved = 0
-    for index in range(1, protected):
-        message = messages[index]
-        if message["role"] != "tool":
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        # Idempotent: skip placeholders written by an earlier pass.
-        if content.startswith(PRUNED_TOOL_HEADER):
-            continue
-        call_id = message.get("tool_call_id")
-        label = (
-            f"{names[call_id]} ({call_id})"
-            if call_id is not None and call_id in names
-            else str(call_id or "unknown")
-        )
-        placeholder = (
-            f"{PRUNED_TOOL_HEADER}: {label}, {len(content):,} chars.\n"
-            "Re-run the tool if you need this output again.]"
-        )
-        # Only count replacements that shrink; short results would get longer.
-        delta = _estimate_tokens(content) - _estimate_tokens(placeholder)
-        if delta <= 0:
-            continue
-        message["content"] = placeholder
-        pruned += 1
-        saved += delta
-
-    return PruneResult(pruned_messages=pruned, saved_estimate=saved)
-
-
-def summary_transcript(messages: list[ChatMessage]) -> str:
+def _summary_transcript(messages: list[ChatMessage]) -> str:
     """Serialize the messages being summarized as JSON."""
     return json.dumps(messages, ensure_ascii=False, indent=2)
 
 
-def summary_message(summary: str) -> UserMessage:
+def _summary_message(summary: str) -> UserMessage:
     return {
         "role": "user",
         "content": f"{SUMMARY_HEADER}\n\n{summary.strip()}",
     }
 
 
-def is_summary_message(message: ChatMessage) -> bool:
+def _is_summary_message(message: ChatMessage) -> bool:
     """Whether a message is the synthetic summary from an earlier compaction."""
     content = message.get("content")
     return (

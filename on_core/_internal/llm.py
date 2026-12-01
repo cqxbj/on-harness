@@ -15,7 +15,6 @@ from .context import AssistantMessage, ChatMessage
 # The host may pass a versioned label such as "on-harness/preview-v0.1.0".
 DEFAULT_USER_AGENT = "on-harness"
 
-
 def default_headers(
     base_url: str | None,
     *,
@@ -57,11 +56,13 @@ async def request_chat(
     on_content: Callable[[str], None] | None = None,
     on_thinking: Callable[[str], None] | None = None,
     base_url: str | None = None,
-) -> tuple[AssistantMessage, dict[str, int] | None]:
-    """Call the LLM once and return (complete assistant message, usage).
+) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
+    """Call the LLM once and return (assistant message, usage, finish_reason).
 
     usage is {"prompt_tokens", "completion_tokens"}; None when the endpoint
-    does not return it. While streaming, content deltas go to on_content and
+    does not return it. finish_reason is the provider's stop reason (``stop``,
+    ``tool_calls``, ``length``, ``content_filter``; None when omitted). While
+    streaming, content deltas go to on_content and
     reasoning deltas (reasoning_content, e.g. DeepSeek reasoner) go to
     on_thinking. Reasoning is also stored on the assistant message as
     reasoning_content so it can be replayed when tools are present.
@@ -124,8 +125,8 @@ async def consume_stream(
     stream: AsyncIterator[ChatCompletionChunk],
     on_content: Callable[[str], None] | None = None,
     on_thinking: Callable[[str], None] | None = None,
-) -> tuple[AssistantMessage, dict[str, int] | None]:
-    """Assemble a chunk stream into (complete message, usage), matching SDK semantics.
+) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
+    """Assemble a chunk stream into (message, usage, finish_reason).
 
     Rules:
     - accumulate delta.content fragments;
@@ -136,6 +137,10 @@ async def consume_stream(
       appended, never overwritten;
     - id / name normally appear once, so write them only when empty; this also
       tolerates servers that repeat them in every fragment;
+    - finish_reason appears on the last chunk that carries a choice (None on
+      every earlier chunk); the last non-None value wins. It is returned
+      separately, never stored on the message: assistant messages are replayed
+      to the provider, and an extra key would be rejected;
     - final chunks without choices carry no content but may carry usage
       (include_usage mode).
     """
@@ -143,6 +148,7 @@ async def consume_stream(
     reasoning_parts: list[str] = []
     slots: dict[int, dict[str, str]] = {}
     usage: dict[str, int] | None = None
+    finish_reason: str | None = None
 
     async for chunk in stream:
         raw_usage: object = getattr(chunk, "usage", None)
@@ -157,6 +163,8 @@ async def consume_stream(
             }
         if not chunk.choices:  # usage-only chunk: nothing to assemble
             continue
+        if chunk.choices[0].finish_reason:
+            finish_reason = chunk.choices[0].finish_reason
         delta = chunk.choices[0].delta
 
         # Reasoning stream (DeepSeek: reasoning_content; some endpoints: reasoning):
@@ -204,7 +212,7 @@ async def consume_stream(
         ]
         # OpenAI protocol: assistant messages with tool_calls use null content.
         message["content"] = message["content"] or None
-    return message, usage
+    return message, usage, finish_reason
 
 
 class LLMClient:
@@ -232,7 +240,7 @@ class LLMClient:
         tools: list[dict[str, object]] | None = None,
         on_content: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
-    ) -> tuple[AssistantMessage, dict[str, int] | None]:
+    ) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
         return await request_chat(
             self._client,
             model,

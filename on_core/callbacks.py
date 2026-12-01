@@ -66,6 +66,16 @@ class OnToolResult(Protocol):
     ) -> None: ...
 
 
+class OnUsage(Protocol):
+    """Signal that context usage changed after a request.
+
+    Carries no data: the host pulls the fresh snapshot via the public
+    ``context_usage()`` API, so this contract stays free of runtime types.
+    """
+
+    def __call__(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class UIBridge:
     """Everything the core needs from the UI, in one object."""
@@ -82,6 +92,8 @@ class UIBridge:
     on_thinking: OnText | None = None
     # Optional system notices such as context pruning or compaction.
     on_note: OnNote | None = None
+    # Optional live context usage, pushed after each request's usage is recorded.
+    on_usage: OnUsage | None = None
 
 
 async def _ignore_tool(

@@ -111,7 +111,6 @@ from ._internal.context import (
     UsageSnapshot,
     agent_status_message,
     clear_usage,
-    compact_if_needed,
     ensure_context_limit,
     format_compaction_result,
     get_context_system_prompt,
@@ -349,12 +348,21 @@ class SessionRuntime:
         return await self._run_turn(user_input)
 
     async def compact_now(self) -> CompactionResult:
-        """Manual compaction, regardless of threshold."""
-        return await summarize_context(
+        """Manual compaction, regardless of threshold.
+
+        Emits the result note via on_note (same channel as automatic compaction),
+        so the host displays a string and never formats the result itself.
+        """
+        result = await summarize_context(
             self._context,
             self._request_summary,
             COMPACTION_PROMPT,
         )
+        if self._ui_bridge is not None and self._ui_bridge.on_note is not None:
+            self._ui_bridge.on_note(
+                format_compaction_result(result) or "Nothing to compact"
+            )
+        return result
 
     def switch_agent(self, name: str) -> None:
         """Switch the active profile; every built-in agent shares one template."""
@@ -423,8 +431,8 @@ class SessionRuntime:
             shell_backend=self._tool_manager.shell_backend_status,
         )
 
-    def context_usage(self) -> UsageSnapshot | None:
-        """Return the latest measured context usage, when available."""
+    def context_usage(self) -> UsageSnapshot:
+        """Return the latest context usage (measured, or estimated fallback)."""
         return usage(self._context)
 
     # ------------------------------------------------------------------
@@ -716,9 +724,10 @@ class SessionRuntime:
             for _ in range(self._agent.max_steps):
                 steps += 1
 
-                # Make room before the request. Automatic compaction prunes
-                # old tool results first and only summarizes when pruning is
-                # not enough; a pre_compact hook may veto compaction entirely.
+                # Make room before the request: over the compaction threshold,
+                # a pre_compact hook may veto; otherwise summarize earlier
+                # history. Then enforce the hard stop once, unconditionally, so
+                # an over-budget request is never sent.
                 if needs_compaction(context):
                     reason = await self.hooks.emit(
                         HookEvent.PRE_COMPACT,
@@ -729,23 +738,17 @@ class SessionRuntime:
                             self._ui_bridge.on_note(
                                 f"Context compaction skipped: {reason}"
                             )
-                        # Compaction was vetoed, but the hard stop still
-                        # applies: ensure_context_limit raises
-                        # ContextLimitReached once usage is at the hard-stop
-                        # percent, so an overflowing request is never sent.
-                        ensure_context_limit(context)
                     else:
-                        await compact_if_needed(
+                        result = await summarize_context(
                             context,
                             self._request_summary,
                             COMPACTION_PROMPT,
-                            self._ui_bridge.on_note,
                         )
-                else:
-                    # Below the compaction threshold, but usage may already
-                    # be past the hard stop; that check is cheap and
-                    # unconditional.
-                    ensure_context_limit(context)
+                        if self._ui_bridge.on_note is not None:
+                            note = format_compaction_result(result)
+                            if note:
+                                self._ui_bridge.on_note(note)
+                ensure_context_limit(context)
 
                 # Compaction keeps only the newest tool round, so mid-turn it
                 # summarizes the status away. Re-inject it when that happened
@@ -756,18 +759,76 @@ class SessionRuntime:
                     )
 
                 # Ask the model; streaming output goes straight to the UI.
-                assistant_message, usage = await self._llm_client.chat(
-                    self._core_config.model,
-                    self._reasoning_effort,
-                    context.messages,
-                    self._tool_manager.schemas(),
-                    on_content=self._ui_bridge.on_content,
-                    on_thinking=self._ui_bridge.on_thinking,
+                # Provider errors propagate as-is, including "request too
+                # long": no automatic compaction/retry here. The user can
+                # Compact manually and send again.
+                assistant_message, usage, finish_reason = (
+                    await self._llm_client.chat(
+                        self._core_config.model,
+                        self._reasoning_effort,
+                        context.messages,
+                        self._tool_manager.schemas(),
+                        on_content=self._ui_bridge.on_content,
+                        on_thinking=self._ui_bridge.on_thinking,
+                    )
                 )
                 record_usage(context, usage)
+                # Signal the UI after every request so it can pull fresh usage
+                # and track each step live, not only at the turn boundary.
+                if self._ui_bridge.on_usage is not None:
+                    self._ui_bridge.on_usage()
+
+                # ----------------------------------------------------------
+                # finish_reason: why the model stopped generating tokens.
+                # OpenAI Chat Completions, choices[].finish_reason — official
+                # enum and descriptions (openai/openai-openapi):
+                #   stop           hit a natural stop point or a provided
+                #                  stop sequence
+                #   length         the maximum number of tokens specified in
+                #                  the request was reached (output limit)
+                #   tool_calls     the model called a tool
+                #   content_filter content was omitted due to a flag from
+                #                  the content filters
+                #   function_call  (deprecated) the model called a function
+                # Only length / content_filter mean "cut short": repair the
+                # message and add an honest notice. stop / tool_calls are
+                # complete replies and fall through to the normal flow.
+                # ----------------------------------------------------------
+                tool_calls = assistant_message.get("tool_calls") or []
+                if finish_reason in ("length", "content_filter"):
+                    # Shared repair (both reasons cut the reply short): drop
+                    # half-emitted tool calls — their arguments may be invalid
+                    # JSON, and orphan tool_calls without tool results would
+                    # poison the next request — and ensure a string content.
+                    # The model's text is preserved and stored in history.
+                    assistant_message.pop("tool_calls", None)
+                    if assistant_message.get("content") is None:
+                        assistant_message["content"] = ""
+                    context.messages.append(assistant_message)
+                    text = assistant_message.get("content") or ""
+
+                    # Reason-specific notice, appended to the returned answer
+                    # only (never stored in history).
+                    if finish_reason == "length":
+                        detail = (
+                            "Response was cut off by the provider's output "
+                            "limit; the tool calls it was emitting were "
+                            "discarded, retry the request."
+                            if tool_calls
+                            else "Response was cut off by the provider's "
+                            "output limit; the answer may be incomplete, ask "
+                            "to continue."
+                        )
+                    else:  # content_filter
+                        detail = (
+                            "The provider's content filter stopped this "
+                            "response; it may be incomplete."
+                        )
+                    return f"{text}\n\n({detail})".strip()
+
+                # stop / tool_calls (or None): a complete reply, normal flow.
                 context.messages.append(assistant_message)
 
-                tool_calls = assistant_message.get("tool_calls") or []
                 if not tool_calls:
                     content = assistant_message.get("content")
                     answer = (
@@ -802,7 +863,7 @@ class SessionRuntime:
         Uses no tools and no reasoning stream: the compaction prompt controls
         the output, and the summary is plain text, not a model turn.
         """
-        assistant_message, _ = await self._llm_client.chat(
+        assistant_message, _, _ = await self._llm_client.chat(
             self._core_config.model,
             "none",
             messages,
