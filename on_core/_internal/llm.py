@@ -15,100 +15,6 @@ from .context import AssistantMessage, ChatMessage
 # The host may pass a versioned label such as "on-harness/preview-v0.1.0".
 DEFAULT_USER_AGENT = "on-harness"
 
-def default_headers(
-    base_url: str | None,
-    *,
-    user_agent: str = DEFAULT_USER_AGENT,
-) -> dict[str, str] | None:
-    """OpenCode Go requires a session header; other providers get no custom headers."""
-    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
-    if host != "opencode.ai" and not host.endswith(".opencode.ai"):
-        return None
-    session_id = uuid.uuid4().hex
-    return {
-        "x-opencode-session": session_id,
-        "User-Agent": user_agent,
-    }
-
-
-def build_client(
-    api_key: str,
-    base_url: str | None,
-    *,
-    user_agent: str = DEFAULT_USER_AGENT,
-) -> AsyncOpenAI | None:
-    """Build the client; stay constructible before first-run setup."""
-    if not api_key:
-        return None
-    return AsyncOpenAI(
-        api_key=api_key,
-        base_url=base_url,
-        default_headers=default_headers(base_url, user_agent=user_agent),
-    )
-
-
-async def request_chat(
-    client: AsyncOpenAI | None,
-    model: str,
-    reasoning_effort: str,
-    messages: list[ChatMessage],
-    tools: list[dict[str, object]] | None = None,
-    on_content: Callable[[str], None] | None = None,
-    on_thinking: Callable[[str], None] | None = None,
-    base_url: str | None = None,
-) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
-    """Call the LLM once and return (assistant message, usage, finish_reason).
-
-    usage is {"prompt_tokens", "completion_tokens"}; None when the endpoint
-    does not return it. finish_reason is the provider's stop reason (``stop``,
-    ``tool_calls``, ``length``, ``content_filter``; None when omitted). While
-    streaming, content deltas go to on_content and
-    reasoning deltas (reasoning_content, e.g. DeepSeek reasoner) go to
-    on_thinking. Reasoning is also stored on the assistant message as
-    reasoning_content so it can be replayed when tools are present.
-
-    reasoning_effort is sent directly; ``none`` means off, so there is no
-    separate thinking toggle. DeepSeek additionally mirrors the same value in
-    ``extra_body.thinking``.
-    """
-    if client is None:
-        raise RuntimeError(
-            "API key is not configured; open Settings and add an API key."
-        )
-    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
-    is_deepseek = host == "api.deepseek.com" or host.endswith(".deepseek.com")
-    # The SDK's create() has a large overload set of keyword-only parameters,
-    # while this request is assembled incrementally (effort/tools are
-    # optional). Keep this one dynamic boundary rather than falsifying types.
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    if is_deepseek:
-        kwargs["extra_body"] = {
-            "thinking": {
-                "type": "disabled" if reasoning_effort == "none" else "enabled"
-            }
-        }
-    kwargs["reasoning_effort"] = reasoning_effort
-    if tools:
-        kwargs["tools"] = tools
-    stream = await client.chat.completions.create(**kwargs)
-    try:
-        return await consume_stream(stream, on_content, on_thinking)
-    finally:
-        # Defensive close. The SDK's AsyncStream already closes the response
-        # when iteration ends or raises, cancellation included, so this is
-        # normally a no-op; keeping it means cleanup does not depend on the
-        # provider stream's internals. A close failure must not mask the
-        # CancelledError already propagating.
-        try:
-            await stream.close()
-        except Exception:  # noqa: BLE001 - cleanup must not replace the outcome
-            pass
-
 
 def _token_count(value: object) -> int:
     """Coerce a provider-reported token count; unknown shapes count as zero."""
@@ -121,7 +27,7 @@ def _token_count(value: object) -> int:
     return 0
 
 
-async def consume_stream(
+async def _consume_stream(
     stream: AsyncIterator[ChatCompletionChunk],
     on_content: Callable[[str], None] | None = None,
     on_thinking: Callable[[str], None] | None = None,
@@ -216,7 +122,7 @@ async def consume_stream(
 
 
 class LLMClient:
-    """Client holder only; model and reasoning effort are passed per chat call."""
+    """One provider connection; model and reasoning effort are passed per chat call."""
 
     def __init__(
         self,
@@ -225,11 +131,29 @@ class LLMClient:
         *,
         user_agent: str = DEFAULT_USER_AGENT,
     ):
-        self._base_url = base_url
-        self._client = build_client(
-            api_key,
-            base_url,
-            user_agent=user_agent,
+        host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+        # DeepSeek also mirrors the effort into extra_body.thinking; resolve
+        # the host once here instead of on every request.
+        self._is_deepseek = (
+            host == "api.deepseek.com" or host.endswith(".deepseek.com")
+        )
+        # OpenCode Go requires a session header; other providers get no
+        # custom headers.
+        headers = None
+        if host == "opencode.ai" or host.endswith(".opencode.ai"):
+            headers = {
+                "x-opencode-session": uuid.uuid4().hex,
+                "User-Agent": user_agent,
+            }
+        # Stay constructible before first-run setup: no key means no client.
+        self._client = (
+            AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                default_headers=headers,
+            )
+            if api_key
+            else None
         )
 
     async def chat(
@@ -241,13 +165,52 @@ class LLMClient:
         on_content: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
     ) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
-        return await request_chat(
-            self._client,
-            model,
-            reasoning_effort,
-            messages,
-            tools,
-            on_content,
-            on_thinking,
-            base_url=self._base_url,
-        )
+        """Call the LLM once and return (assistant message, usage, finish_reason).
+
+        usage is {"prompt_tokens", "completion_tokens"}; None when the endpoint
+        does not return it. finish_reason is the provider's stop reason (``stop``,
+        ``tool_calls``, ``length``, ``content_filter``; None when omitted). While
+        streaming, content deltas go to on_content and
+        reasoning deltas (reasoning_content, e.g. DeepSeek reasoner) go to
+        on_thinking. Reasoning is also stored on the assistant message as
+        reasoning_content so it can be replayed when tools are present.
+
+        reasoning_effort is sent directly; ``none`` means off, so there is no
+        separate thinking toggle. DeepSeek additionally mirrors the same value in
+        ``extra_body.thinking``.
+        """
+        if self._client is None:
+            raise RuntimeError(
+                "API key is not configured; open Settings and add an API key."
+            )
+        # The SDK's create() has a large overload set of keyword-only parameters,
+        # while this request is assembled incrementally (effort/tools are
+        # optional). Keep this one dynamic boundary rather than falsifying types.
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if self._is_deepseek:
+            kwargs["extra_body"] = {
+                "thinking": {
+                    "type": "disabled" if reasoning_effort == "none" else "enabled"
+                }
+            }
+        kwargs["reasoning_effort"] = reasoning_effort
+        if tools:
+            kwargs["tools"] = tools
+        stream = await self._client.chat.completions.create(**kwargs)
+        try:
+            return await _consume_stream(stream, on_content, on_thinking)
+        finally:
+            # Defensive close. The SDK's AsyncStream already closes the response
+            # when iteration ends or raises, cancellation included, so this is
+            # normally a no-op; keeping it means cleanup does not depend on the
+            # provider stream's internals. A close failure must not mask the
+            # CancelledError already propagating.
+            try:
+                await stream.close()
+            except Exception:  # noqa: BLE001 - cleanup must not replace the outcome
+                pass
