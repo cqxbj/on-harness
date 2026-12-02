@@ -618,34 +618,42 @@ class SessionRuntime:
                 tool_args: dict[str, object] = parsed
             except ValueError as exc:
                 result = f"Error: failed to parse tool arguments: {exc}"
+                self._ui_bridge.on_tool_result(name, result, tool_call_id)
+                return tool_call_id, result
             else:
                 await self._ui_bridge.on_tool(name, tool_args, tool_call_id)
-                # pre_tool_use hooks run tool existence, deny list, plan mode,
-                # and confirmation; the first truthy reason blocks execution.
-                reason = await self.hooks.emit(
-                    HookEvent.PRE_TOOL_USE,
-                    name,
-                    tool_args,
-                    tool_call_id,
-                )
-                if reason:
-                    result = str(reason)
-                    executed = False
-                else:
-                    result = await self._tool_manager.execute(name, tool_args)
-                    executed = True
-
-                await self.hooks.emit(
-                    HookEvent.POST_TOOL_USE,
-                    name,
-                    tool_args,
-                    tool_call_id,
-                    result,
-                    executed,
-                )
-
-            self._ui_bridge.on_tool_result(name, result, tool_call_id)
-            return tool_call_id, result
+                # Once on_tool fired, a matching on_tool_result must always
+                # follow — success, tool error, policy denial, or cancellation.
+                # Default to the cancellation text so a Stop mid-execute still
+                # reports a result to the UI; the caller's cancellation salvage
+                # pairs the same text into history.
+                result = _CANCELLED_TOOL_RESULT
+                executed = False
+                try:
+                    # pre_tool_use hooks run tool existence, deny list, plan
+                    # mode, and confirmation; the first truthy reason blocks.
+                    reason = await self.hooks.emit(
+                        HookEvent.PRE_TOOL_USE,
+                        name,
+                        tool_args,
+                        tool_call_id,
+                    )
+                    if reason:
+                        result = str(reason)
+                    else:
+                        result = await self._tool_manager.execute(name, tool_args)
+                        executed = True
+                    await self.hooks.emit(
+                        HookEvent.POST_TOOL_USE,
+                        name,
+                        tool_args,
+                        tool_call_id,
+                        result,
+                        executed,
+                    )
+                finally:
+                    self._ui_bridge.on_tool_result(name, result, tool_call_id)
+                return tool_call_id, result
 
         async def __run_tool_calls(
             tool_calls: list[ToolCall],
