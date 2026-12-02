@@ -19,7 +19,8 @@ DESKTOP_CONFIG_NAME = "desktop.json"
 TOOL_RESULT_PREVIEW_CHARS_DEFAULT = 500
 MIN_WINDOW_SIZE = 640
 
-# Defaults mirror on_desktop.theme without importing it (theme imports config).
+# Defaults mirror on_desktop.ui.theme; duplicated so config (data layer) stays
+# independent of the UI layer.
 DEFAULT_APPEARANCE = "system"
 DEFAULT_ACCENT = "violet"
 

@@ -20,7 +20,7 @@ from on_core.config import (
     CoreConfig,
 )
 
-from .config import DesktopConfig
+from ..config import DesktopConfig
 from .theme import (
     ACCENT_NAMES,
     ACCENTS,
