@@ -9,10 +9,6 @@
   <img src="https://img.shields.io/badge/status-early%20development-orange?style=flat-square" alt="Early development">
 </p>
 
-> **Status: early development.** Both the core runtime and the desktop UI are
-> under active development and will keep being optimized; interfaces may break
-> between commits.
-
 ## What this is
 
 On Harness is a coding-agent harness built from scratch in Python: a runtime
@@ -20,85 +16,54 @@ that drives an OpenAI-compatible model through a turn loop — tool dispatch,
 permissions, context management, subagents — with a Flet desktop app on top.
 Both are under active development.
 
-
-<p align="center">
-  <img src="assets/screenshot.png" alt="On Harness desktop app" width="860">
-</p>
-
 ## How it fits together
 
 ```
-on_desktop/           Flet UI: declarative components, pure reducers
-      │  commands            ▲  UIBridge events
-      ▼                      │
-on_core/session.py    public session contract (one conversation)
-      │
-      ▼
-on_core/_internal/    private runtime: turn loop, tools, permissions,
-                      shell/sandbox, skills, context, prompts
+Host / Desktop / TUI
+   |                  ^
+   | commands         | UIBridge events
+   | snapshot()       |
+   v                  |
++--------------------------+
+|          Session         |   public API only
++------------+-------------+
+             |
+             | delegates
+             v
++--------------------------+
+|      SessionRuntime      |   on_core._internal.session.runtime
+| context | tools | config |
+| prompts | input | agents |
++------------+-------------+
+             |
+             v
+          run_turn
 ```
 
-`on_core` never imports Flet. A `SessionRuntime` is one conversation, not an
+`on_core` never imports Flet. A public `Session` is one conversation, not an
 application: the desktop host owns the window, settings, and persistence, and
-talks to the runtime through a documented public contract. Child subagents are
-separate runtimes with their own context and model loop.
+talks to the private runtime through this facade. Child subagents are separate
+runtimes with their own context and model loop.
+
+<p align="center">
+  <img src="assets/screenshot_01.png" alt="On Harness desktop app" width="860">
+</p>
 
 ## What's already working
 
-**The turn loop and tools.** A session streams model output, assembles streamed
-tool calls, executes the built-in tools (`read`, `write`, `edit`, `glob`,
-`grep`, `shell`), and feeds results back until the model stops or the step
-limit is reached. Tool output is bounded at the source, so a huge file or a
-runaway command cannot silently consume the context window.
-
-**A permission layer, not a prompt instruction.** Every call passes through a
-built-in `pre_tool_use` hook. Declared path arguments are validated as written:
-absolute paths, protected components such as `.git`, and a separate action for
-targets outside the workspace (allow, confirm, or deny). `build` runs file
-tools and routes shells through the sandbox; `plan` is read-only and denies
-mutating tools before the path check.
-
-**A real shell boundary.** On macOS, commands run under a seatbelt
-(`sandbox-exec`) profile: writes only under the workspace and temp roots,
-credential paths denied, network allowed. The default `require` mode fails
-closed when no usable sandbox exists; `auto` and `off` are explicit opt-outs.
-The command string is never parsed for safety — destructive patterns are only a
-confirmation rail.
-
-**Isolated subagents.** Only the primary session gets the `subagent` tool.
-Children run in parallel batches of three with their own context, hooks, and
-model loop; `explore` is read-only. A child's output returns only as the
-parent's final tool result, and children never receive the `subagent` tool
-themselves.
-
-**Skills and context.** Project skills override user skills. Only names and
-descriptions enter the system prompt; the body is loaded on demand through a
-read-only `skill` tool, together with a bounded view of its bundled files. Long
-conversations compact at a configurable percentage of the context window. The
-system prompt depends only on the agent profile, so switching approval mode
-does not invalidate the provider's prefix cache.
-
-**A declarative desktop UI.** Streaming, tool grouping, and turn folding are
-pure state transitions in `view.py`; the host pushes events into that state and
-never patches rendered controls. Settings cover the connection, shell backend,
-and appearance. One foreground session per window, no saved history or
-background runs.
-
-## Design notes
-
-- **Regex is not a security boundary.** Shell text is scanned heuristically,
-  but confinement comes from the sandbox backend and `require` fails closed.
-  This is the difference between a warning and a boundary.
-- **The context window is a budget.** Every tool has an output cap; shell
-  retention keeps a head and a tail with a truncation marker in constant
-  memory; compaction is driven by measured usage against the configured
-  context window.
-- **Subagents return reports, not conversations.** The parent gets one result
-  per child, which keeps the main context clean and makes recursion impossible
-  by construction.
-- **The UI is a client of the runtime.** Reducers own display state, the host
-  owns lifecycle and persistence, and the core has no Flet dependency. The same
-  session contract could drive another frontend.
+- **Turn loop and tools.** Streams model output and runs the built-in `read`,
+  `write`, `edit`, `glob`, `grep`, and `shell` tools, with bounded output.
+- **Permission layer.** Every call passes a `pre_tool_use` check: `build` runs
+  file tools and sandboxed shells, `plan` is read-only.
+- **Shell sandbox.** macOS seatbelt confinement; the default `require` mode
+  fails closed without a usable sandbox.
+- **Isolated subagents.** Child sessions run in parallel batches of three with
+  their own context; `explore` is read-only and returns a single report.
+- **Skills and compaction.** Project skills override user skills and load on
+  demand; long conversations compact at a configurable context-window threshold.
+- **Declarative desktop UI.** Streaming transcript, several independent
+  in-memory conversations per window, and settings for connection, shell, and
+  appearance. No saved history yet.
 
 ## Getting started
 
@@ -122,7 +87,9 @@ That directory contains:
   window, compaction threshold, and `shell_backend_mode` (`require` by default)
 - `desktop.json` — window, appearance, and workspace
 
-`config.example.json` shows the shape.
+`config.example.json` and `on_desktop/desktop.example.json` show the two file
+shapes. Desktop `workspace: null` means "use the current working directory";
+set it to an absolute path to pin a different workspace.
 
 To build a packaged macOS app (full Xcode required):
 
@@ -130,15 +97,10 @@ To build a packaged macOS app (full Xcode required):
 flet build macos
 ```
 
-## Project layout
-
-| Path | Role |
-| --- | --- |
-| `on_core/session.py` | Public session boundary: turn loop, UI events, subagent batches |
-| `on_core/_internal/` | Private runtime: tools, permissions, shell, skills, context, hooks, prompts |
-| `on_desktop/` | Flet desktop app: composition root, reducers, theme, settings |
-| `main.py` | Entry point used by `flet build` |
-| `config.example.json` | Sample runtime configuration |
+Flet builds from the repository root so `main.py` can import both packages, but
+`[tool.flet.app].exclude` keeps the bundle scoped to `on_desktop` and its core
+dependency. Future frontends such as `on_tui/`, tests, docs, and local demo
+directories are not packaged.
 
 ## Status and scope
 
