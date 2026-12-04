@@ -32,12 +32,16 @@ Host / Desktop / TUI
              v
 +--------------------------+
 |      SessionRuntime      |   on_core._internal.session.runtime
-| context | tools | config |
-| prompts | input | agents |
+| llm    | context | tools |
+| policy | config | prompt |
+|           ...            |
 +------------+-------------+
              |
              v
-          run_turn
++--------------------------+
+|         run_turn         |
+|        agent loop        |
++--------------------------+
 ```
 
 `on_core` never imports Flet. A public `Session` is one conversation, not an
@@ -46,7 +50,7 @@ talks to the private runtime through this facade. Child subagents are separate
 runtimes with their own context and model loop.
 
 <p align="center">
-  <img src="assets/screenshot_01.png" alt="On Harness desktop app" width="860">
+  <img src="assets/home.png" alt="On Harness desktop app" width="860">
 </p>
 
 ## What's already working
