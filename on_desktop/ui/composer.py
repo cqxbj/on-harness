@@ -1,8 +1,10 @@
-"""Floating composer widget: input, agent/effort/model chips, send/stop.
+"""Floating composer widget: input, autocomplete, agent/effort/model chips.
 
-The composer input stays uncontrolled (no ``on_change``, constant ``value``
-prop) so IME composition is never disturbed; clearing or filling it remounts
-the field under a new key instead of mutating a live control.
+The composer input stays uncontrolled (constant ``value`` prop) so IME
+composition is never disturbed; clearing or filling it remounts the field under
+a new key instead of mutating a live control. ``on_change`` only READS the text
+to drive /command and @file autocomplete (a separate list); it never sets the
+value prop, so the field is not remounted while typing.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import flet as ft
 
 from on_core.config import REASONING_EFFORT_CHOICES
 
-from .theme import Palette
+from .theme import DEFAULT_CONTENT_WIDTH, Palette
 
 _SEND_HINT = "Enter to send · Shift+Enter for a new line"
 _BUSY_HINT = "Working… · Stop cancels the task"
@@ -33,7 +35,9 @@ def ComposerInput(
     seed_text: str,
     palette: Palette,
     disabled: bool,
+    max_lines: int,
     on_submit: Callable[[], None],
+    on_change: Callable[[str], None],
     register: Callable[[ft.TextField], None],
 ):
     # Uncontrolled on purpose: the value prop never changes between remounts,
@@ -47,8 +51,11 @@ def ComposerInput(
         hint_text="Ask about this workspace…",
         multiline=True,
         min_lines=1,
-        max_lines=8,
+        max_lines=max_lines,
         shift_enter=True,
+        # Arrow Up/Down drive the autocomplete highlight instead of moving the
+        # caret (page-level key events handle them).
+        ignore_up_down_keys=True,
         filled=False,
         border=ft.NoInputBorder(),
         text_size=14,
@@ -58,6 +65,7 @@ def ComposerInput(
         autofocus=True,
         disabled=disabled,
         on_submit=lambda _e: on_submit(),
+        on_change=lambda e: on_change(e.control.value),
     )
     # Hand the live instance to the host for read-on-submit and focus().
     register(field)
@@ -68,19 +76,24 @@ def ComposerInput(
 def ComposerView(
     palette: Palette,
     *,
+    content_width: int = DEFAULT_CONTENT_WIDTH,
+    max_input_lines: int = 8,
+    model: str = "",
+    on_model: Callable[[], None] | None = None,
+    on_mention: Callable[[], None] | None = None,
+    status: ft.Control | None = None,
     busy: bool,
     configured: bool,
     agent_names: tuple[str, ...],
     agent_name: str,
     effort: str,
-    model: str,
     seed_nonce: int,
     seed_text: str,
     on_send: Callable[[], None],
     on_stop: Callable[[], None],
     on_agent: Callable[[str], None],
     on_effort: Callable[[str], None],
-    on_model: Callable[[], None],
+    on_change: Callable[[str], None],
     register_input: Callable[[ft.TextField], None],
 ):
     def submit() -> None:
@@ -126,18 +139,36 @@ def ComposerView(
         )
         for name in agent_names
     ]
-    # Explicit list[ft.Control]: list is invariant, so inferred narrow list
-    # types would not match the controls parameters.
-    model_chip_controls: list[ft.Control] = [
-        ft.Icon(ft.Icons.MEMORY, size=14, color=palette.text_tertiary),
-        ft.Text(
-            model or "No model",
-            size=11,
-            color=palette.text_tertiary,
-            max_lines=1,
-            overflow=ft.TextOverflow.ELLIPSIS,
+    # The model is informational here, not a dropdown: the chip shows which
+    # endpoint answers and opens connection settings when clicked.
+    compact = content_width < 760
+    model_label = model or "No model"
+    model_limit = 22 if compact else 28
+    if len(model_label) > model_limit:
+        model_label = f"{model_label[: model_limit - 1]}…"
+    model_chip = ft.Container(
+        content=ft.Row(
+            [
+                ft.Icon(
+                    ft.Icons.MEMORY, size=14, color=palette.text_tertiary
+                ),
+                ft.Text(
+                    model_label,
+                    size=11,
+                    color=palette.text_tertiary,
+                    max_lines=1,
+                ),
+            ],
+            spacing=5,
+            tight=True,
         ),
-    ]
+        border=ft.Border.all(1, palette.border),
+        border_radius=999,
+        padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+        tooltip=model or "Model settings",
+        on_click=(lambda _e: on_model()) if on_model is not None else None,
+        ink=on_model is not None,
+    )
     chips: list[ft.Control] = [
         ft.PopupMenuButton(
             content=chip(
@@ -160,34 +191,54 @@ def ComposerView(
             ],
             disabled=locked,
         ),
-        ft.Container(
-            content=ft.Row(model_chip_controls, spacing=5, tight=True),
-            border=ft.Border.all(1, palette.border),
-            border_radius=999,
-            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
-            disabled=not configured,
-            on_click=lambda _e: on_model(),
-        ),
-        ft.Container(expand=True),
-        ft.Text(hint, size=11, color=palette.text_tertiary),
-        ft.FilledButton(
-            content=ft.Icon(
-                ft.Icons.STOP if busy else ft.Icons.SEND,
-                size=18,
-                color=palette.accent_text,
-            ),
-            width=38,
-            height=38,
-            bgcolor=palette.red if busy else palette.accent,
-            # Stop stays clickable while busy, even with no model configured.
-            disabled=not (configured or busy),
-            style=ft.ButtonStyle(
-                shape=ft.CircleBorder(),
-                padding=0,
-            ),
-            on_click=lambda _e: submit(),
-        ),
+        model_chip,
     ]
+    if on_mention is not None:
+        chips.append(
+            ft.IconButton(
+                ft.Icons.ALTERNATE_EMAIL,
+                icon_size=18,
+                icon_color=palette.text_secondary,
+                tooltip="Mention a file",
+                width=28,
+                height=28,
+                disabled=locked,
+                style=ft.ButtonStyle(
+                    shape=ft.CircleBorder(),
+                    padding=0,
+                ),
+                on_click=lambda _e, insert=on_mention: insert(),
+            )
+        )
+    chips.extend(
+        [
+            ft.Container(expand=True),
+            # Status telemetry sits inside the input card, after the chips,
+            # so it reads as composer chrome, not another transcript line.
+            status
+            if status is not None
+            else ft.Text(hint, size=11, color=palette.text_tertiary),
+            ft.FilledButton(
+                content=ft.Icon(
+                    ft.Icons.STOP if busy else ft.Icons.SEND,
+                    size=18,
+                    color=palette.accent_text,
+                ),
+                width=38,
+                height=38,
+                bgcolor=palette.red if busy else palette.accent,
+                # Stop stays clickable while busy, even with no model
+                # configured.
+                disabled=not (configured or busy),
+                tooltip="Stop" if busy else "Send · Enter",
+                style=ft.ButtonStyle(
+                    shape=ft.CircleBorder(),
+                    padding=0,
+                ),
+                on_click=lambda _e: submit(),
+            ),
+        ]
+    )
     composer_controls: list[ft.Control] = [
         # The key kwarg (consumed by @ft.component, absent from the typed
         # signature) makes the call resolve to Unknown; cast it back.
@@ -197,7 +248,9 @@ def ComposerView(
                 seed_text,
                 palette,
                 locked,
+                max_input_lines,
                 submit,
+                on_change,
                 register_input,
                 # A new nonce remounts the field: this is how the host clears
                 # or fills the input without touching live text.
@@ -206,12 +259,12 @@ def ComposerView(
         ),
         ft.Row(
             chips,
-            spacing=8,
+            spacing=6 if compact else 8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     ]
-    return ft.Container(
-        margin=ft.Margin.only(left=24, right=24, top=4, bottom=18),
+    composer_box = ft.Container(
+        width=content_width,
         padding=ft.Padding.symmetric(horizontal=14, vertical=10),
         bgcolor=palette.surface,
         border=ft.Border.all(1, palette.border),
@@ -230,4 +283,11 @@ def ComposerView(
             tight=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         ),
+    )
+    # Centering aligns the composer with the transcript's reading column; the
+    # margins keep it off the window edge when the window is narrow.
+    return ft.Container(
+        margin=ft.Margin.only(left=24, right=24, top=6, bottom=14),
+        alignment=ft.Alignment.CENTER,
+        content=composer_box,
     )

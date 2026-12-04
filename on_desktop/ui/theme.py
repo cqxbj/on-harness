@@ -13,6 +13,36 @@ APPEARANCE_CHOICES: tuple[str, ...] = ("system", "light", "dark")
 DEFAULT_APPEARANCE = "system"
 DEFAULT_ACCENT = "violet"
 
+SIDEBAR_WIDTH = 248
+
+# The content column scales with the window: about 80% of the area beside the
+# sidebar, clamped so small windows stay usable and very wide windows keep a
+# readable line length. The views receive the resolved width as a prop.
+CONTENT_WIDTH_RATIO = 0.8
+CONTENT_MIN_WIDTH = 640
+CONTENT_MAX_WIDTH = 1120
+DEFAULT_CONTENT_WIDTH = 800
+
+
+def content_width_for(viewport_width: float) -> int:
+    """Resolve the shared column width from the current window width."""
+    main_width = max(0.0, float(viewport_width) - SIDEBAR_WIDTH)
+    if main_width <= 0:
+        return DEFAULT_CONTENT_WIDTH
+    return round(
+        min(
+            CONTENT_MAX_WIDTH,
+            max(CONTENT_MIN_WIDTH, main_width * CONTENT_WIDTH_RATIO),
+        )
+    )
+
+
+def input_max_lines_for(viewport_height: float) -> int:
+    """Scale the composer's growth budget with the window height."""
+    if viewport_height <= 0:
+        return 8
+    return max(4, min(12, round(viewport_height / 100)))
+
 
 @dataclass(frozen=True, slots=True)
 class Accent:

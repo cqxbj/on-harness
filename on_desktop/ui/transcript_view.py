@@ -7,9 +7,11 @@ as plain Text, finalized answers as Markdown.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import flet as ft
 
-from ..formatting import format_args, format_tool_args, preview
+from ..formatting import format_tool_args, preview, tool_summary
 from ..state.transcript import (
     AssistantItem,
     Item,
@@ -19,9 +21,7 @@ from ..state.transcript import (
     ToolGroup,
     UserItem,
 )
-from .theme import Palette
-
-CONTENT_MAX_WIDTH = 680
+from .theme import DEFAULT_CONTENT_WIDTH, Palette
 
 # Transcript rhythm: turns breathe. A tool run lives inside the merged
 # assistant block, so it needs no transcript gap of its own.
@@ -72,6 +72,12 @@ def _markdown_control(text: str, palette: Palette) -> ft.Markdown:
             color=palette.text,
             bgcolor=palette.code_bg,
         ),
+        codeblock_decoration=ft.BoxDecoration(
+            bgcolor=palette.code_bg,
+            border=ft.Border.all(1, palette.border),
+            border_radius=ft.BorderRadius.all(8),
+        ),
+        codeblock_padding=12,
         blockquote_text_style=ft.TextStyle(
             color=palette.text_secondary,
             italic=True,
@@ -124,6 +130,7 @@ def ReasoningPane(text: str, palette: Palette):
                 on_click=lambda _e: set_open(not open_),
                 padding=ft.Padding.symmetric(vertical=2),
                 border_radius=6,
+                ink=True,
             ),
             ft.Text(
                 text,
@@ -154,6 +161,107 @@ def SegmentView(seg: Segment, palette: Palette, markdown: bool):
         )
         controls.append(body)
     return ft.Column(controls, spacing=6, tight=True)
+
+
+def _tool_failed(output: str | None) -> bool:
+    return output is not None and output.lstrip().startswith("Error:")
+
+
+def _diff_preview_line(
+    prefix: str, text: str, color: str, palette: Palette
+) -> ft.Container:
+    return ft.Container(
+        content=ft.Text(
+            f"{prefix} {text}",
+            size=11,
+            color=color,
+            font_family="monospace",
+            selectable=True,
+        ),
+        bgcolor=ft.Colors.with_opacity(0.10, color),
+        border_radius=4,
+        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+    )
+
+
+def _change_preview(
+    call: ToolCall, palette: Palette, limit: int
+) -> ft.Control | None:
+    """Compact inline change block for write/edit tool cards."""
+    rows: list[ft.Control] = []
+    hidden = 0
+    if call.name == "write":
+        lines = str(call.args.get("content") or "").splitlines()
+        shown = lines[:limit]
+        rows = [
+            _diff_preview_line("+", line, palette.green, palette)
+            for line in shown
+        ]
+        hidden = len(lines) - len(shown)
+    elif call.name == "edit":
+        old_lines = str(call.args.get("oldString") or "").splitlines()
+        new_lines = str(call.args.get("newString") or "").splitlines()
+        old_shown = old_lines[: max(0, limit // 2)]
+        new_shown = new_lines[: limit - len(old_shown)]
+        rows = [
+            _diff_preview_line("-", line, palette.red, palette)
+            for line in old_shown
+        ]
+        rows.extend(
+            _diff_preview_line("+", line, palette.green, palette)
+            for line in new_shown
+        )
+        hidden = (
+            len(old_lines)
+            - len(old_shown)
+            + len(new_lines)
+            - len(new_shown)
+        )
+    else:
+        return None
+    if not rows:
+        return None
+    if hidden:
+        rows.append(
+            ft.Text(
+                f"… {hidden} more lines",
+                size=11,
+                color=palette.text_tertiary,
+            )
+        )
+    return ft.Container(
+        content=ft.Column(rows, spacing=1, tight=True),
+        margin=ft.Margin.only(left=26, top=2),
+    )
+
+
+def _tool_status(call: ToolCall, palette: Palette) -> ft.Row:
+    """One status cluster per call: spinner, a check, or failure."""
+    controls: list[ft.Control]
+    if call.output is None:
+        controls = [
+            ft.ProgressRing(
+                width=13, height=13, stroke_width=2, color=palette.accent
+            ),
+            ft.Text("Running", size=11, color=palette.accent),
+        ]
+    elif _tool_failed(call.output):
+        controls = [
+            ft.Icon(ft.Icons.ERROR_OUTLINE, size=15, color=palette.red),
+            ft.Text("Failed", size=11, color=palette.red),
+        ]
+    else:
+        controls = [
+            ft.Icon(
+                ft.Icons.CHECK_CIRCLE_OUTLINE, size=15, color=palette.green
+            )
+        ]
+    return ft.Row(
+        controls,
+        spacing=4,
+        tight=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
 
 
 @ft.component
@@ -198,57 +306,88 @@ def ToolCallView(
                     ),
                 ]
             )
-    return ft.Container(
-        content=ft.Column(
+
+    header: list[ft.Control] = [
+        ft.Icon(_icon_for_tool(call.name), size=16, color=palette.accent)
+    ]
+    if call.name == "subagent":
+        description = str(call.args.get("description") or "Delegated task")
+        agent = str(call.args.get("agent") or "explore")
+        header.extend(
             [
+                ft.Text(
+                    description,
+                    size=13,
+                    weight=ft.FontWeight.W_600,
+                    color=palette.text,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                    expand=True,
+                ),
                 ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.Icon(
-                                _icon_for_tool(call.name),
-                                size=16,
-                                color=palette.accent,
-                            ),
-                            ft.Text(
-                                call.name,
-                                size=13,
-                                weight=ft.FontWeight.W_600,
-                                color=palette.text,
-                            ),
-                            ft.Text(
-                                format_args(call.args),
-                                size=11,
-                                color=palette.text_secondary,
-                                font_family="monospace",
-                                max_lines=1,
-                                overflow=ft.TextOverflow.ELLIPSIS,
-                                expand=True,
-                            ),
-                            ft.Icon(
-                                ft.Icons.EXPAND_LESS
-                                if expanded
-                                else ft.Icons.EXPAND_MORE,
-                                size=16,
-                                color=palette.text_tertiary,
-                            ),
-                        ],
-                        spacing=10,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    on_click=lambda _e: set_expanded(not expanded),
-                    padding=ft.Padding.symmetric(vertical=2),
-                    border_radius=8,
+                    content=ft.Text(agent, size=11, color=palette.accent),
+                    bgcolor=palette.accent_soft,
+                    border_radius=999,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=3),
                 ),
-                ft.Column(
-                    details,
-                    spacing=6,
-                    visible=expanded,
-                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ]
+        )
+    else:
+        header.extend(
+            [
+                ft.Text(
+                    call.name,
+                    size=13,
+                    weight=ft.FontWeight.W_600,
+                    color=palette.text,
                 ),
-            ],
-            spacing=8,
-            tight=True,
-        ),
+                ft.Text(
+                    tool_summary(call.name, call.args),
+                    size=11,
+                    color=palette.text_secondary,
+                    font_family="monospace",
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                    expand=True,
+                ),
+            ]
+        )
+    header.append(_tool_status(call, palette))
+    header.append(
+        ft.Icon(
+            ft.Icons.EXPAND_LESS if expanded else ft.Icons.EXPAND_MORE,
+            size=16,
+            color=palette.text_tertiary,
+        )
+    )
+    body: list[ft.Control] = [
+        ft.Container(
+            content=ft.Row(
+                header,
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            on_click=lambda _e: set_expanded(not expanded),
+            padding=ft.Padding.symmetric(vertical=2),
+            border_radius=8,
+            ink=True,
+        )
+    ]
+    change = _change_preview(
+        call, palette, 30 if expanded else 6
+    )
+    if change is not None:
+        body.append(change)
+    body.append(
+        ft.Column(
+            details,
+            spacing=6,
+            visible=expanded,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+    )
+    return ft.Container(
+        content=ft.Column(body, spacing=8, tight=True),
         padding=ft.Padding.symmetric(horizontal=14, vertical=6),
         border=(
             ft.Border.only(top=ft.BorderSide(width=1, color=palette.border))
@@ -263,6 +402,7 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
     # Runs start expanded so tool activity stays visible while it happens.
     expanded, set_expanded = ft.use_state(True)
     multiple = len(group.calls) > 1
+    subagents_only = all(call.name == "subagent" for call in group.calls)
     return ft.Container(
         content=ft.Column(
             [
@@ -270,12 +410,20 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
                     content=ft.Row(
                         [
                             ft.Icon(
-                                ft.Icons.BUILD,
+                                (
+                                    ft.Icons.ACCOUNT_TREE
+                                    if subagents_only
+                                    else ft.Icons.BUILD
+                                ),
                                 size=14,
                                 color=palette.text_tertiary,
                             ),
                             ft.Text(
-                                f"{len(group.calls)} tools",
+                                (
+                                    f"{len(group.calls)} agents"
+                                    if subagents_only
+                                    else f"{len(group.calls)} tools"
+                                ),
                                 size=11,
                                 color=palette.text_secondary,
                             ),
@@ -294,6 +442,7 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
                     on_click=lambda _e: set_expanded(not expanded),
                     padding=ft.Padding.symmetric(horizontal=14, vertical=5),
                     visible=multiple,
+                    ink=True,
                 ),
                 ft.Column(
                     [
@@ -321,25 +470,44 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
 
 
 @ft.component
-def AssistantView(
-    item: AssistantItem,
+def AssistantTurnView(
+    items: tuple[AssistantItem, ...],
     palette: Palette,
     markdown: bool,
     preview_chars: int,
-    model_name: str,
 ):
+    """One assistant identity for a whole turn, including its tool loop.
+
+    The turn's intermediate replies, tool runs, and final answer live in the
+    same visual block; only the header is shared, so a long run does not repeat
+    the avatar and name at every step.
+    """
     body: list[ft.Control] = []
-    for i, part in enumerate(item.body):
-        if isinstance(part, Segment):
-            # Keyed by segment id: the live reply keeps its key when it
-            # commits, so an open reasoning pane survives finalization.
-            body.append(SegmentView(part, palette, markdown, key=part.id))  # pyright: ignore[reportCallIssue]
-        else:
+    for index, item in enumerate(items):
+        if index:
+            # Separates the tool loop from the answer without starting a new
+            # assistant card.
+            body.append(ft.Container(height=8))
+        for part_index, part in enumerate(item.body):
+            if isinstance(part, Segment):
+                # Keyed by segment id: the live reply keeps its key when it
+                # commits, so an open reasoning pane survives finalization.
+                body.append(
+                    SegmentView(part, palette, markdown, key=part.id)  # pyright: ignore[reportCallIssue]
+                )
+            else:
+                body.append(
+                    ToolGroupView(
+                        part,
+                        palette,
+                        preview_chars,
+                        key=f"grp{index}-{part_index}",  # pyright: ignore[reportCallIssue]
+                    )
+                )
+        if item.live is not None:
             body.append(
-                ToolGroupView(part, palette, preview_chars, key=f"grp{i}")  # pyright: ignore[reportCallIssue]
+                SegmentView(item.live, palette, markdown, key=item.live.id)  # pyright: ignore[reportCallIssue]
             )
-    if item.live is not None:
-        body.append(SegmentView(item.live, palette, markdown, key=item.live.id))  # pyright: ignore[reportCallIssue]
     return ft.Row(
         [
             ft.Container(
@@ -354,20 +522,11 @@ def AssistantView(
             ),
             ft.Column(
                 [
-                    ft.Row(
-                        [
-                            ft.Text(
-                                "On Harness",
-                                size=13,
-                                weight=ft.FontWeight.W_600,
-                                color=palette.text,
-                            ),
-                            ft.Text(
-                                model_name, size=11, color=palette.text_tertiary
-                            ),
-                        ],
-                        spacing=8,
-                        tight=True,
+                    ft.Text(
+                        "On Harness",
+                        size=13,
+                        weight=ft.FontWeight.W_600,
+                        color=palette.text,
                     ),
                     *body,
                 ],
@@ -382,13 +541,7 @@ def AssistantView(
 
 
 @ft.component
-def ItemView(
-    item: Item,
-    palette: Palette,
-    markdown: bool,
-    preview_chars: int,
-    model_name: str,
-):
+def ItemView(item: UserItem | NoteItem, palette: Palette):
     if isinstance(item, UserItem):
         return ft.Row(
             [
@@ -406,36 +559,35 @@ def ItemView(
             alignment=ft.MainAxisAlignment.END,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
-    if isinstance(item, NoteItem):
-        # Long or multi-line notices (e.g. a compaction summary) read better as
-        # a left-aligned block; short notices stay a small centered pill.
-        if "\n" in item.text or len(item.text) > 100:
-            return ft.Container(
-                content=ft.Text(item.text, size=12, color=palette.text_secondary),
+    # Long or multi-line notices (e.g. a compaction summary) read better as
+    # a left-aligned block; short notices stay a small centered pill.
+    if "\n" in item.text or len(item.text) > 100:
+        return ft.Container(
+            content=ft.Text(item.text, size=12, color=palette.text_secondary),
+            bgcolor=palette.surface,
+            border=ft.Border.all(1, palette.border),
+            border_radius=9,
+            padding=ft.Padding.all(12),
+            margin=ft.Margin.symmetric(vertical=6),
+        )
+    return ft.Row(
+        [
+            ft.Container(
+                content=ft.Text(
+                    item.text, size=11, color=palette.text_secondary
+                ),
                 bgcolor=palette.surface,
                 border=ft.Border.all(1, palette.border),
-                border_radius=9,
-                padding=ft.Padding.all(12),
-                margin=ft.Margin.symmetric(vertical=6),
+                border_radius=999,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=6),
             )
-        return ft.Row(
-            [
-                ft.Container(
-                    content=ft.Text(
-                        item.text, size=11, color=palette.text_secondary
-                    ),
-                    bgcolor=palette.surface,
-                    border=ft.Border.all(1, palette.border),
-                    border_radius=999,
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-                )
-            ],
-            alignment=ft.MainAxisAlignment.CENTER,
-        )
-    return AssistantView(item, palette, markdown, preview_chars, model_name)
+        ],
+        alignment=ft.MainAxisAlignment.CENTER,
+    )
 
 
 MemoItem = ft.memo(ItemView)
+MemoAssistantTurn = ft.memo(AssistantTurnView)
 
 
 _SUGGESTIONS = (
@@ -462,7 +614,69 @@ _SUGGESTIONS = (
 
 
 @ft.component
-def EmptyStateView(palette: Palette, workspace_name: str, on_prompt):
+def EmptyStateView(
+    palette: Palette,
+    workspace_name: str,
+    on_prompt: Callable[[str], None],
+    configured: bool = True,
+    on_connect: Callable[[], None] | None = None,
+    content_width: int = DEFAULT_CONTENT_WIDTH,
+):
+    hero = ft.Container(
+        width=58,
+        height=58,
+        bgcolor=palette.accent_soft,
+        border_radius=18,
+        alignment=ft.Alignment.CENTER,
+        content=ft.Icon(
+            ft.Icons.AUTO_AWESOME, size=30, color=palette.accent
+        ),
+    )
+    if not configured:
+        connect = None
+        if on_connect is not None:
+            connect = ft.FilledButton(
+                "Connect a model",
+                icon=ft.Icons.KEY,
+                bgcolor=palette.accent,
+                color=palette.accent_text,
+                on_click=lambda _e, open_settings=on_connect: open_settings(),
+            )
+        return ft.Container(
+            expand=True,
+            content=ft.Column(
+                [
+                    hero,
+                    ft.Column(
+                        [
+                            ft.Text(
+                                "Connect a model to get started",
+                                size=28,
+                                weight=ft.FontWeight.W_700,
+                                color=palette.text,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                            ft.Text(
+                                "Add a model and API key in Settings, then "
+                                "On Harness can read, edit, and run commands "
+                                f"in {workspace_name}.",
+                                size=14,
+                                color=palette.text_secondary,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ],
+                        spacing=8,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    *([connect] if connect is not None else []),
+                ],
+                expand=True,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=24,
+            ),
+        )
+
     cards = []
     for icon, title, subtitle, prompt in _SUGGESTIONS:
         cards.append(
@@ -500,22 +714,14 @@ def EmptyStateView(palette: Palette, workspace_name: str, on_prompt):
                 padding=ft.Padding.all(16),
                 expand=True,
                 on_click=lambda _e, p=prompt: on_prompt(p),
+                ink=True,
             )
         )
     return ft.Container(
         expand=True,
         content=ft.Column(
             [
-                ft.Container(
-                    width=58,
-                    height=58,
-                    bgcolor=palette.accent_soft,
-                    border_radius=18,
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Icon(
-                        ft.Icons.AUTO_AWESOME, size=30, color=palette.accent
-                    ),
-                ),
+                hero,
                 ft.Column(
                     [
                         ft.Text(
@@ -539,7 +745,7 @@ def EmptyStateView(palette: Palette, workspace_name: str, on_prompt):
                 ft.Row(
                     cards,
                     spacing=12,
-                    width=CONTENT_MAX_WIDTH,
+                    width=content_width,
                     alignment=ft.MainAxisAlignment.CENTER,
                     vertical_alignment=ft.CrossAxisAlignment.START,
                 ),
@@ -557,26 +763,48 @@ def TranscriptView(
     items: list[Item],
     palette: Palette,
     *,
+    content_width: int = DEFAULT_CONTENT_WIDTH,
     markdown: bool,
     preview_chars: int,
-    model_name: str,
     workspace_name: str,
-    on_prompt,
+    on_prompt: Callable[[str], None],
+    configured: bool = True,
+    on_connect: Callable[[], None] | None = None,
     busy: bool = False,
 ):
     if not items and not busy:
-        return EmptyStateView(palette, workspace_name, on_prompt)
-    children: list[ft.Control] = [
-        MemoItem(
-            item,
+        return EmptyStateView(
             palette,
-            markdown,
-            preview_chars,
-            model_name,
-            key=item.id,
+            workspace_name,
+            on_prompt,
+            configured,
+            on_connect,
+            content_width,
         )
-        for item in items
-    ]
+    children: list[ft.Control] = []
+    turn: list[AssistantItem] = []
+
+    def flush_turn() -> None:
+        if not turn:
+            return
+        children.append(
+            MemoAssistantTurn(
+                tuple(turn),
+                palette,
+                markdown,
+                preview_chars,
+                key=f"turn-{turn[0].id}",
+            )
+        )
+        turn.clear()
+
+    for item in items:
+        if isinstance(item, AssistantItem):
+            turn.append(item)
+            continue
+        flush_turn()
+        children.append(MemoItem(item, palette, key=item.id))
+    flush_turn()
     # One turn-level spinner: the agent is still working until it gives a final
     # answer (busy clears at end_turn). Not per-tool — covers the whole turn.
     if busy:
@@ -598,7 +826,7 @@ def TranscriptView(
                 [
                     ft.Column(
                         children,
-                        width=CONTENT_MAX_WIDTH,
+                        width=content_width,
                         spacing=GAP_TURN,
                         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     )

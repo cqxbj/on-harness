@@ -183,7 +183,10 @@ def add_tool(
 
 
 def set_tool_result(
-    t: Transcript, call_id: str, name: str, output: str
+    t: Transcript,
+    call_id: str,
+    name: str,
+    output: str,
 ) -> Transcript:
     items = list(t.items)
     for i in range(len(items) - 1, _turn_start(items) - 1, -1):

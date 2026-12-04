@@ -14,7 +14,7 @@ from pathlib import Path
 import flet as ft
 
 from on_core.config import load_core_config, user_config_path
-from on_core.session import create_on_session
+from on_core.session import create_session
 
 from .config import load_desktop_config, user_desktop_config_path
 from .host import DesktopHost
@@ -22,7 +22,14 @@ from .state.transcript import Transcript
 from .ui.composer import ComposerView
 from .ui.settings import SettingsView
 from .ui.sidebar import SidebarView
-from .ui.theme import normalize_accent, normalize_appearance, resolve_palette
+from .ui.status_bar import status_pill
+from .ui.theme import (
+    content_width_for,
+    input_max_lines_for,
+    normalize_accent,
+    normalize_appearance,
+    resolve_palette,
+)
 from .ui.topbar import TopBarView
 from .ui.transcript_view import TranscriptView
 
@@ -45,6 +52,14 @@ def App(host: DesktopHost):
             brightness,
         ),
         [desktop.appearance, desktop.accent, brightness],
+    )
+    content_width = ft.use_memo(
+        lambda: content_width_for(ui.viewport_width),
+        [ui.viewport_width],
+    )
+    input_lines = ft.use_memo(
+        lambda: input_max_lines_for(ui.viewport_height),
+        [ui.viewport_height],
     )
 
     def setup() -> None:
@@ -72,10 +87,11 @@ def App(host: DesktopHost):
     def new_chat() -> None:
         host.page.run_task(host.new_chat)
 
-    settings_open = ui.settings_open
-    if settings_open:
+    page = ui.page
+    if page == "settings":
         content = SettingsView(
             palette,
+            content_width=content_width,
             core=core,
             desktop=desktop,
             configured=ui.configured,
@@ -85,39 +101,43 @@ def App(host: DesktopHost):
             on_save_context=host.save_context,
             on_save_connection=host.save_connection,
             on_save_shell=host.save_shell,
+            skills=ui.skills,
+            user_skills_path=ui.user_skills_path,
+            config_dir=ui.config_dir,
+            on_open_config_folder=host.open_config_folder,
         )
-        title, subtitle = "Settings", "Appearance and connection"
+        title, subtitle = (
+            "Settings",
+            "Appearance, connection, runtime, and skills",
+        )
     else:
         content = TranscriptView(
             transcript.items,
             palette,
+            content_width=content_width,
             markdown=desktop.markdown,
             preview_chars=desktop.tool_result_preview_chars,
-            model_name=ui.model_name,
             workspace_name=ui.workspace_name,
             on_prompt=host.fill_composer,
+            configured=ui.configured,
+            on_connect=host.open_settings,
             busy=ui.busy,
         )
         title, subtitle = ui.title, ui.workspace_name
 
     # STRETCH on every column in the chain: without it a Column sizes to
-    # its widest child and left-aligns, which pins the 680px reading column
+    # its widest child and left-aligns, which pins the shared content column
     # to the sidebar edge instead of centering it in the main area.
     # Explicit list[ft.Control]: list is invariant, so an inferred
     # list[Container | Column] would not match the controls parameter.
     main_controls: list[ft.Control] = [
         TopBarView(
             palette,
+            content_width=content_width,
             title=title,
             subtitle=subtitle,
-            model=ui.model_name,
-            settings_open=settings_open,
-            on_back=host.close_settings,
-            on_connection=host.open_settings,
-            on_compact=lambda: launch(host.compact_current),
-            on_workspace=pick_workspace,
-            on_settings=host.open_settings,
-            on_quit=host.quit,
+            show_back=page != "chat",
+            on_back=host.close_page,
         ),
         ft.Container(content=content, expand=True),
         # Hidden, not unmounted: the composer draft survives a trip through
@@ -125,22 +145,37 @@ def App(host: DesktopHost):
         ft.Container(
             content=ComposerView(
                 palette,
+                content_width=content_width,
+                max_input_lines=input_lines,
+                model=ui.model_name,
+                on_model=host.open_settings,
+                on_mention=host.insert_mention,
+                status=(
+                    status_pill(
+                        palette,
+                        usage=ui.usage,
+                        activity=ui.activity,
+                        shell_backend=ui.shell_backend,
+                        compact=content_width < 760,
+                    )
+                    if ui.configured
+                    else None
+                ),
                 busy=ui.busy,
                 configured=ui.configured,
                 agent_names=ui.agent_names,
                 agent_name=ui.agent_name,
                 effort=ui.effort,
-                model=ui.model_name,
                 seed_nonce=seed[0],
                 seed_text=seed[1],
                 on_send=lambda: launch(host.send_current),
                 on_stop=host._cancel_current,
                 on_agent=host.set_agent,
                 on_effort=host.set_reasoning_effort,
-                on_model=host.open_settings,
+                on_change=host.on_composer_change,
                 register_input=register_input,
             ),
-            visible=not settings_open,
+            visible=page == "chat",
         ),
     ]
     root_controls: list[ft.Control] = [
@@ -148,13 +183,14 @@ def App(host: DesktopHost):
             palette,
             workspace_name=ui.workspace_name,
             workspace_path=ui.workspace_path,
-            usage=ui.usage,
             busy=ui.busy,
-            settings_selected=settings_open,
+            settings_selected=page == "settings",
+            sessions=ui.sessions,
             on_new_chat=new_chat,
             on_workspace=pick_workspace,
-            on_compact=lambda: launch(host.compact_current),
             on_settings=host.open_settings,
+            on_select_session=host.switch_session,
+            on_close_session=host.request_close_session,
         ),
         ft.Column(
             main_controls,
@@ -184,7 +220,7 @@ def main() -> None:
     async def app_main(page: ft.Page) -> None:
         # One session per page connection: a reconnect gets a fresh runtime
         # instead of rebinding a bridge that is already bound.
-        session = create_on_session(core_config, workspace)
+        session = create_session(core_config, workspace)
         host = DesktopHost(
             page,
             session,

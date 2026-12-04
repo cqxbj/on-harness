@@ -1,0 +1,10 @@
+{
+  "appearance": "system",
+  "accent": "violet",
+  "markdown": true,
+  "show_thinking": true,
+  "tool_result_preview_chars": 500,
+  "window_width": 1180,
+  "window_height": 840,
+  "workspace": null
+}

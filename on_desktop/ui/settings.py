@@ -1,10 +1,12 @@
 """Declarative full-page settings surface.
 
-Form fields keep their text uncontrolled (value prop mirrors the persisted
-config, ``on_change`` only syncs the live instance) so typing never triggers
-a value patch; save handlers read the registered instances. Switches and
-segmented buttons use local component state. Status lines are local state;
-persisted changes flow back through props.
+The page is split into General, Connection, Runtime, and Skills panels. Form
+fields keep
+their text uncontrolled (value prop mirrors the persisted config, ``on_change``
+only syncs the live instance) so typing never triggers a value patch; save
+handlers read the registered instances. Switches and segmented buttons use
+local component state. Status lines are local state; persisted changes flow
+back through props.
 """
 
 from __future__ import annotations
@@ -19,20 +21,21 @@ from on_core.config import (
     SHELL_BACKEND_MODE_CHOICES,
     CoreConfig,
 )
+from on_core.session import SkillInfo
 
 from ..config import DesktopConfig
+from .skills import SkillsPanel
 from .theme import (
     ACCENT_NAMES,
     ACCENTS,
     APPEARANCE_CHOICES,
+    DEFAULT_CONTENT_WIDTH,
     Palette,
     accent_label,
     appearance_label,
     normalize_accent,
     normalize_appearance,
 )
-
-_CONTENT_WIDTH = 680
 
 
 def _field(
@@ -109,6 +112,7 @@ def _status_text(palette: Palette, status: tuple[str, bool]) -> ft.Text:
 def SettingsView(
     palette: Palette,
     *,
+    content_width: int = DEFAULT_CONTENT_WIDTH,
     core: CoreConfig,
     desktop: DesktopConfig,
     configured: bool,
@@ -118,9 +122,14 @@ def SettingsView(
     on_save_context: Callable[[CoreConfig], None],
     on_save_connection: Callable[[CoreConfig], None],
     on_save_shell: Callable[[CoreConfig], str],
+    skills: tuple[SkillInfo, ...],
+    user_skills_path: str,
+    config_dir: str,
+    on_open_config_folder: Callable[[], None],
 ):
     # Local form state: toggles, shell mode, the API key (clearable after
-    # save), and per-section status lines.
+    # save), active settings panel, and per-section status lines.
+    panel, set_panel = ft.use_state("general")
     show_thinking, set_show_thinking = ft.use_state(desktop.show_thinking)
     markdown, set_markdown = ft.use_state(desktop.markdown)
     shell_mode, set_shell_mode = ft.use_state(core.shell_backend_mode)
@@ -132,6 +141,7 @@ def SettingsView(
     context_status, set_context_status = ft.use_state(_no_status)
     shell_status, set_shell_status = ft.use_state(_no_status)
     connection_status, set_connection_status = ft.use_state(_no_status)
+    config_status, set_config_status = ft.use_state(_no_status)
 
     # Live instances of the uncontrolled text fields, for save handlers.
     # MutableRef.current is typed Optional; normalize it once per render.
@@ -251,6 +261,14 @@ def SettingsView(
             return
         set_api_key("")
         set_connection_status(("Saved", False))
+
+    def open_config_folder() -> None:
+        try:
+            on_open_config_folder()
+        except Exception as exc:  # noqa: BLE001 - surface platform errors
+            set_config_status((f"Could not open folder: {exc}", True))
+            return
+        set_config_status(("Opened in file manager", False))
 
     def appearance_changed(event: ft.Event[ft.SegmentedButton]) -> None:
         selected = list(event.control.selected or [])
@@ -374,6 +392,47 @@ def SettingsView(
         ),
         _section(
             palette,
+            "Config folder",
+            (
+                "config.json (connection and runtime settings) and "
+                "desktop.json (appearance and window state) live here."
+            ),
+            [
+                ft.Row(
+                    [
+                        ft.Icon(
+                            ft.Icons.FOLDER_OPEN,
+                            size=18,
+                            color=palette.accent,
+                        ),
+                        ft.Text(
+                            config_dir or "~/.config/on-harness",
+                            size=11,
+                            color=palette.text_secondary,
+                            font_family="monospace",
+                            selectable=True,
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            expand=True,
+                        ),
+                        ft.OutlinedButton(
+                            "Open folder",
+                            icon=ft.Icons.OPEN_IN_NEW,
+                            style=ft.ButtonStyle(
+                                color=palette.accent,
+                                side=ft.BorderSide(1, palette.border),
+                            ),
+                            on_click=lambda _e: open_config_folder(),
+                        ),
+                    ],
+                    spacing=10,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                _status_text(palette, config_status),
+            ],
+        ),
+        _section(
+            palette,
             "Context",
             "Token budget and automatic compaction. Changes apply to the active session.",
             [
@@ -478,8 +537,61 @@ def SettingsView(
         ),
     ]
 
+    (
+        appearance_card,
+        conversation_card,
+        config_card,
+        context_card,
+        shell_card,
+        connection_card,
+    ) = cards
+    panel_tabs = ft.SegmentedButton(
+        segments=[
+            ft.Segment(
+                value="general",
+                label=ft.Text("General"),
+                icon=ft.Icons.TUNE,
+            ),
+            ft.Segment(
+                value="connection",
+                label=ft.Text("Connection"),
+                icon=ft.Icons.KEY,
+            ),
+            ft.Segment(
+                value="runtime",
+                label=ft.Text("Runtime"),
+                icon=ft.Icons.MEMORY,
+            ),
+            ft.Segment(
+                value="skills",
+                label=ft.Text("Skills"),
+                icon=ft.Icons.EXTENSION,
+            ),
+        ],
+        selected=[panel],
+        show_selected_icon=False,
+        on_change=lambda e: set_panel(
+            list(e.control.selected or [panel])[0]
+        ),
+    )
+    panel_cards: dict[str, list[ft.Control]] = {
+        "general": [appearance_card, conversation_card, config_card],
+        "connection": [connection_card],
+        "runtime": [context_card, shell_card],
+        "skills": [
+            SkillsPanel(
+                palette,
+                skills=skills,
+                user_skills_path=user_skills_path,
+            )
+        ],
+    }
     row_controls: list[ft.Control] = [
-        ft.Column(cards, width=_CONTENT_WIDTH, spacing=14)
+        ft.Column(
+            [panel_tabs, *panel_cards.get(panel, cards)],
+            width=content_width,
+            spacing=14,
+        )
     ]
     list_controls: list[ft.Control] = [
         ft.Row(
