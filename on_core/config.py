@@ -67,6 +67,15 @@ SHELL_BACKEND_MODE_CHOICES = ("auto", "off", "require")
 SHELL_BACKEND_MODE_DEFAULT = "require"
 
 # ---------------------------------------------------------------------------
+# Tool output and paging defaults
+# ---------------------------------------------------------------------------
+
+# Shared model-facing output cap (head 70% + tail 30% plus a marker).
+# Defined here so both tools and skills can reference the cap without coupling.
+MAX_OUTPUT_CHARS = 60_000
+READ_DEFAULT_LIMIT = 5_000
+
+# ---------------------------------------------------------------------------
 # Model request defaults
 # ---------------------------------------------------------------------------
 
@@ -102,7 +111,8 @@ class CoreConfig:
 
     # Shell backend selection. "require" fails closed when no platform sandbox
     # is available; "auto" falls back to local with an explicit status; "off"
-    # forces local. See executor.make_shell_backend for the selection logic.
+    # forces local. See _internal/tools/_shell/executor.py for the selection
+    # logic.
     shell_backend_mode: str = SHELL_BACKEND_MODE_DEFAULT
 
     def __post_init__(self) -> None:

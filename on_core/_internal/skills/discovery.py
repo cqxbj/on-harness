@@ -6,12 +6,12 @@ has two consumers:
 
 - Prompt discovery (``discover_prompt_skills``) runs once at session startup
   and contributes each skill's metadata to the system prompt index.
-- The ``skill`` tool in ``tools.py`` loads one body on demand through
+- The ``skill`` tool in ``tools/skill.py`` loads one body on demand through
   ``skill_body_from_markdown``, lists bundled files through
   ``skill_structure``, and reads them through the same tool.
 
 Both consumers share the root resolution and frontmatter parsing sections
-below. Prompt index rendering lives in ``prompts.py``.
+below. Prompt index rendering lives in the sibling ``prompt.py``.
 """
 
 from __future__ import annotations
@@ -231,8 +231,8 @@ def validate_skill_fields(
 
 
 # ---- prompt discovery -----------------------------------------------------
-# SessionRuntime calls discover_prompt_skills() once; prompts.py renders the
-# returned SkillMeta entries into the system prompt index.
+# SessionRuntime calls discover_prompt_skills() once; the prompts package
+# renders the returned SkillMeta entries into the system prompt index.
 
 @dataclass(frozen=True)
 class SkillMeta:
@@ -241,6 +241,15 @@ class SkillMeta:
     name: str
     description: str
     scope: str = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class SkillInfo:
+    """One discovered skill, safe to project to a frontend."""
+
+    name: str
+    description: str
+    scope: str
 
 
 def discover_prompt_skills(

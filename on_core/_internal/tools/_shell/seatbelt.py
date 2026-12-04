@@ -39,7 +39,7 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
-from ... import config as core_config
+from .... import config as core_config
 from .environment import shell_environment
 from .executor import ShellResult, _shell_argv, _wait_for_process
 

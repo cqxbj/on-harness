@@ -1,38 +1,22 @@
-"""Prompt content and assembly.
+"""Static prompt texts; each prompt is one readable block."""
 
-Each prompt is one readable block. ``${skills}`` marks where the workspace
-skills index is injected at session start, via :class:`string.Template` — the
-single part discovered from disk. The index is rendered here, next to the
-prompts that consume it.
+AGENTS_FILENAME = "AGENTS.md"
 
-The system prompt depends only on the profile, never on the active approval
-mode. Switching modes therefore leaves the request prefix untouched, so provider
-prefix caching survives; the mode travels in the per-turn ``<agent status>``
-block instead.
+INIT_PROMPT = f"""\
+Initialize project instructions for this workspace.
+
+Inspect the repository structure, manifests, documentation, and representative
+source files. Create or update `{AGENTS_FILENAME}` at the workspace root. If the
+file already exists, read it first and use the edit tool to update it in place:
+keep useful existing content and only add or correct verified details. Do not
+use write to replace or delete the file wholesale.
+
+Record only stable, repository-specific guidance: purpose, tech stack, layout,
+verified commands, conventions, and non-obvious gotchas. Do not invent commands
+or include generic advice. Keep it concise and actionable. Use the read, glob,
+and grep tools to inspect before writing, then write only `{AGENTS_FILENAME}`.
 """
 
-from string import Template
-from typing import Sequence
-
-from .skills import SKILL_SCOPE_PROJECT, SKILL_SCOPE_USER, SkillMeta
-
-SKILL_DESCRIPTION_MAX_CHARS = 1000
-SKILL_INDEX_MAX_CHARS = 30_000
-
-_SKILLS_INDEX_HEADER = """\
-## Skills
-
-Available skills are listed below with their scope and description. When a task
-matches one, call the `skill` tool with its name to load the full instructions
-before acting. Loading a skill also returns a bounded structure of its bundled
-files. Read a bundled file with the `skill` tool's `file` argument; run scripts
-with the shell tool (build mode only).
-
-Skills may be project-level (inside the workspace) or user-level (outside it).
-The `skill` tool reads bundled files from either scope; its `file` argument is
-relative to the selected skill's base directory, not `cwd`.
-
-"""
 
 SYSTEM_PROMPT = """\
 You are On Harness, a coding assistant running in the user's workspace. Help the user
@@ -94,6 +78,8 @@ Subagent delegation:
 - The subagent's final report is returned as the tool result. Do not assume it changed files.
 
 ${skills}
+
+${project_instructions}
 """
 
 EXPLORE_SUBAGENT_SYSTEM_PROMPT = """\
@@ -110,6 +96,8 @@ explicitly and do not invent facts. Do not describe a user-facing implementation
 completed; your final response is a report for the primary agent, not for the user.
 
 ${skills}
+
+${project_instructions}
 """
 
 COMPACTION_PROMPT = """\
@@ -133,71 +121,3 @@ Rules:
 - Write in the same language as the conversation.
 - Output only the summary, with no preamble or headings like "Summary:".
 """
-
-
-def _render_skill_index(skills: Sequence[SkillMeta]) -> str:
-    """Build the metadata index shown in the system prompt."""
-    if not skills:
-        return ""
-
-    skills = sorted(skills, key=lambda skill: skill.name)
-    full_lines = [
-        _render_index_line(skill, SKILL_DESCRIPTION_MAX_CHARS) for skill in skills
-    ]
-    full_text = _SKILLS_INDEX_HEADER + "\n".join(full_lines)
-    if len(full_text) <= SKILL_INDEX_MAX_CHARS:
-        return full_text
-
-    # Keep every name visible. Shrink descriptions uniformly so the model
-    # can still discover and activate each skill within the soft budget.
-    name_only = [_render_index_name(skill) for skill in skills]
-    overhead = len(_SKILLS_INDEX_HEADER) + sum(len(line) + 1 for line in name_only)
-    # Every rendered description also adds ": " between the name and text.
-    overhead += 2 * len(skills)
-    remaining = max(0, SKILL_INDEX_MAX_CHARS - overhead)
-    description_limit = min(
-        SKILL_DESCRIPTION_MAX_CHARS,
-        remaining // len(skills),
-    )
-    compact_lines = [_render_index_line(skill, description_limit) for skill in skills]
-    return _SKILLS_INDEX_HEADER + "\n".join(compact_lines)
-
-
-def _render_index_name(skill: SkillMeta) -> str:
-    """Render a skill name with its scope for the prompt index."""
-    if skill.scope in (SKILL_SCOPE_USER, SKILL_SCOPE_PROJECT):
-        return f"- `{skill.name}` [{skill.scope}]"
-    return f"- `{skill.name}`"
-
-
-def _render_index_line(skill: SkillMeta, description_limit: int) -> str:
-    """Render one skill's name, scope, and optional description."""
-    name = _render_index_name(skill)
-    description = _truncate_description(skill.description, description_limit)
-    return f"{name}: {description}" if description else name
-
-
-def _truncate_description(text: str, limit: int) -> str:
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    if limit == 1:
-        return "…"
-    return text[: limit - 1].rstrip() + "…"
-
-
-def render_system_prompt(template: str, skills: Sequence[SkillMeta]) -> str:
-    """Turn a prompt template into the final prompt by filling in skills.
-
-    ``safe_substitute`` leaves any other ``$name`` in the template untouched,
-    so shell snippets such as ``$HOME`` survive verbatim.
-    """
-    index = _render_skill_index(skills).strip()
-    if "${skills}" in template:
-        composed = Template(template).safe_substitute(skills=index)
-    elif index:
-        composed = f"{template.rstrip()}\n\n{index}"
-    else:
-        composed = template
-    return composed.rstrip() + "\n"

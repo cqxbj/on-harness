@@ -8,15 +8,16 @@ import threading
 from pathlib import Path
 
 from ..agent import ToolRisk
-from ..shell.executor import ShellBackend
 from ._base import MAX_OUTPUT_CHARS, Tool
+from ._shell.environment import shell_environment
+from ._shell.executor import ShellBackend, make_shell_backend
 from .edit import EDIT_TOOL, WRITE_TOOL
 from .glob import GLOB_TOOL
 from .grep import GREP_TOOL
 from .read import READ_TOOL
-from .shell import SHELL_TOOL, SHELL_TOOL_NAME
-from .skill import SKILL_TOOL, SKILL_TOOL_NAME
-from .subagent import SUBAGENT_TOOL_NAME, SubagentRunner
+from .shell import SHELL_TOOL
+from .skill import SKILL_TOOL
+from .subagent import SubagentRunner
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -41,8 +42,9 @@ def default_tools() -> list[Tool]:
     ]
 
 
-# Keys the manager injects itself. Model-supplied values are dropped so a
-# hallucinated or injected argument cannot replace the session's backends.
+# Keys the manager injects according to each Tool's ``inject`` declaration.
+# Model-supplied values are dropped so a hallucinated or injected argument
+# cannot replace the session's backends.
 _INJECTED_TOOL_KEYS = frozenset(
     {
         "workspace",
@@ -53,8 +55,31 @@ _INJECTED_TOOL_KEYS = frozenset(
     }
 )
 
-# Only skill discovery still needs the project root; paths are absolute.
-_WORKSPACE_TOOL_NAMES = frozenset({SKILL_TOOL_NAME})
+
+def _validate_tool_injections(tool: Tool) -> None:
+    """Verify declared injection keys exist and match ``tool.func``'s signature."""
+    unknown = set(tool.inject) - _INJECTED_TOOL_KEYS
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(
+            f"tool '{tool.name}' declares unknown inject keys: {names}"
+        )
+    if "scan_cancel" in tool.inject and inspect.iscoroutinefunction(tool.func):
+        raise ValueError(
+            f"async tool '{tool.name}' cannot declare 'scan_cancel'"
+        )
+    params = inspect.signature(tool.func).parameters
+    accepts_kwargs = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_kwargs:
+        return
+    missing = [key for key in tool.inject if key not in params]
+    if missing:
+        names = ", ".join(missing)
+        raise ValueError(
+            f"tool '{tool.name}' func does not accept injected parameters: {names}"
+        )
 
 
 class ToolManager:
@@ -72,6 +97,7 @@ class ToolManager:
         *,
         subagent_runner: SubagentRunner | None = None,
         user_skills_dir: Path | None = None,
+        shell_backend_mode: str | None = None,
         shell_backend: ShellBackend | None = None,
     ):
         self.workspace = workspace.resolve()
@@ -79,26 +105,29 @@ class ToolManager:
         self._subagent_runner = subagent_runner
         # Supplied by the owning session; the tool layer never reads config.
         self._user_skills_dir = user_skills_dir
-        # The session supplies the selected backend; None uses run_shell's
-        # local fallback for standalone ToolManager tests.
-        self._shell_backend = shell_backend
+        # The session passes the configured mode; backend selection and the
+        # platform sandbox stay inside this package, so nothing above the tool
+        # layer imports the shell machinery. An explicit backend overrides the
+        # mode for tests/embedders; neither leaves run_shell's local fallback.
+        if shell_backend is not None:
+            self._shell_backend: ShellBackend | None = shell_backend
+        elif shell_backend_mode is not None:
+            self._shell_backend = make_shell_backend(
+                self.workspace, shell_backend_mode
+            )
+        else:
+            self._shell_backend = None
         selected = tools or default_tools()
         self._tools = {tool.name: tool for tool in selected}
-        # Tools whose func polls scan_cancel: on Stop the manager sets the
-        # Event so the worker's scan stops within a chunk instead of running
-        # to completion (a cancelled await cannot interrupt a running thread).
-        self._cancellable = {
-            tool.name
-            for tool in self._tools.values()
-            if "scan_cancel" in inspect.signature(tool.func).parameters
-        }
+        for tool in self._tools.values():
+            _validate_tool_injections(tool)
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
     @property
     def shell_backend(self) -> ShellBackend | None:
-        """The selected shell backend, if the owning session supplied one."""
+        """The selected shell backend, if a mode or backend was supplied."""
         return self._shell_backend
 
     @property
@@ -112,14 +141,33 @@ class ToolManager:
             return "local (unsandboxed)"
         return self._shell_backend.status
 
-    def set_shell_backend(self, backend: ShellBackend) -> None:
-        """Replace the shell backend used by subsequent calls.
+    def set_shell_backend_mode(self, mode: str) -> None:
+        """Rebuild the shell backend after the configured sandbox mode changes.
 
-        The session calls this when the sandbox mode changes. ToolManager owns
-        the binding while Tool definitions stay stateless, so the tool layer
-        never imports SessionRuntime or reads config.
+        The session only forwards the new CoreConfig value; selection and
+        platform probing stay in ``_shell.executor`` so no code above the tool
+        layer needs to know about backends.
         """
-        self._shell_backend = backend
+        self._shell_backend = make_shell_backend(self.workspace, mode)
+
+    async def warm_shell_environment(self) -> None:
+        """Read the login-shell environment once, before the first command.
+
+        Packaged apps inherit launchd's minimal environment, so this is where
+        the user's PATH is recovered. The snapshot is process-wide and cached,
+        and a failed probe falls back to the inherited environment. The session
+        calls this at start so the first shell command does not pay the cost;
+        later sessions and subagents reuse the snapshot.
+        """
+        await shell_environment()
+
+    def set_subagent_runner(self, runner: SubagentRunner) -> None:
+        """Bind the parent session's delegation callback after construction.
+
+        The runner is a runtime method, so it cannot be supplied before the
+        runtime exists; the factory wires it once the runtime is built.
+        """
+        self._subagent_runner = runner
 
     def schemas(self) -> list[dict[str, object]]:
         """Return the tools parameter for the LLM.
@@ -151,8 +199,8 @@ class ToolManager:
     ) -> str:
         """Execute a tool; any exception becomes Error text so the model can recover.
 
-        The session's pre_tool_use path policy normalizes declared path
-        arguments to absolute paths before this method runs. Standalone callers
+        The session's pre_tool_use path policy validates declared path
+        arguments as absolute before this method runs. Standalone callers
         must pass absolute paths themselves.
         """
         tool = self._tools.get(name)
@@ -163,17 +211,22 @@ class ToolManager:
             for key, value in args.items()
             if key not in _INJECTED_TOOL_KEYS
         }
-        if name == SUBAGENT_TOOL_NAME:
-            # The subagent tool delegates through the parent-bound runner and
-            # never operates on the workspace itself.
-            if self._subagent_runner is not None:
-                kwargs["subagent_runner"] = self._subagent_runner
-        if name in _WORKSPACE_TOOL_NAMES:
-            kwargs["workspace"] = self.workspace
-        if name == SKILL_TOOL_NAME and self._user_skills_dir is not None:
-            kwargs["user_skills_dir"] = self._user_skills_dir
-        if name == SHELL_TOOL_NAME and self._shell_backend is not None:
-            kwargs["shell_executor"] = self._shell_backend.executor
+        dependencies: dict[str, object] = {
+            "workspace": self.workspace,
+            "user_skills_dir": self._user_skills_dir,
+            "shell_executor": (
+                self._shell_backend.executor
+                if self._shell_backend is not None
+                else None
+            ),
+            "subagent_runner": self._subagent_runner,
+        }
+        for key in tool.inject:
+            if key == "scan_cancel":
+                continue
+            value = dependencies.get(key)
+            if value is not None:
+                kwargs[key] = value
         try:
             if inspect.iscoroutinefunction(tool.func):
                 result = await tool.func(**kwargs)
@@ -182,7 +235,11 @@ class ToolManager:
                 # cancels this await but cannot interrupt the running worker;
                 # scan_cancel is the cooperative flag the scan loops poll, so
                 # set it on cancellation to release the thread within a chunk.
-                cancel = threading.Event() if name in self._cancellable else None
+                cancel = (
+                    threading.Event()
+                    if "scan_cancel" in tool.inject
+                    else None
+                )
                 if cancel is not None:
                     kwargs["scan_cancel"] = cancel
                 try:

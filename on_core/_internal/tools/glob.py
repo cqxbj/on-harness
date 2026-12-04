@@ -7,8 +7,8 @@ import os
 import threading
 from pathlib import Path
 
-from ..agent import ToolRisk
-from ._base import Tool, absolute_path
+from ..agent import ToolPermission, ToolRisk
+from ._base import PathRule, Tool, absolute_path
 
 GLOB_DEFAULT_LIMIT = 100  # default max files returned by glob
 # A result page never needs more than this; larger requests are clamped so a
@@ -229,4 +229,6 @@ GLOB_TOOL = Tool(
     },
     func=find_files,
     risk=ToolRisk.LOW,
+    path_rule=PathRule(("path",), outside_action=ToolPermission.CONFIRM),
+    inject=("scan_cancel",),
 )

@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionChunk
 
+from ..config import CoreConfig
+from ..version import DISPLAY_VERSION
 from .context import AssistantMessage, ChatMessage
 
 # The host may pass a versioned label such as "on-harness/preview-v0.1.0".
@@ -67,6 +69,17 @@ async def _consume_stream(
                     getattr(raw_usage, "completion_tokens", 0)
                 ),
             }
+            # Prompt-cache statistics are provider extensions. OpenAI-compatible
+            # endpoints report them under prompt_tokens_details.cached_tokens;
+            # DeepSeek reports prompt_cache_hit_tokens at the top level. Keep
+            # the key absent when neither is present, so downstream code can
+            # tell "not reported" from "zero tokens cached".
+            details: object = getattr(raw_usage, "prompt_tokens_details", None)
+            cached = getattr(details, "cached_tokens", None)
+            if cached is None:
+                cached = getattr(raw_usage, "prompt_cache_hit_tokens", None)
+            if cached is not None:
+                usage["cached_tokens"] = _token_count(cached)
         if not chunk.choices:  # usage-only chunk: nothing to assemble
             continue
         if chunk.choices[0].finish_reason:
@@ -156,6 +169,13 @@ class LLMClient:
             else None
         )
 
+    async def close(self) -> None:
+        """Release the provider connection; safe to call more than once."""
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.close()
+
     async def chat(
         self,
         model: str,
@@ -167,8 +187,9 @@ class LLMClient:
     ) -> tuple[AssistantMessage, dict[str, int] | None, str | None]:
         """Call the LLM once and return (assistant message, usage, finish_reason).
 
-        usage is {"prompt_tokens", "completion_tokens"}; None when the endpoint
-        does not return it. finish_reason is the provider's stop reason (``stop``,
+        usage is {"prompt_tokens", "completion_tokens"}, plus "cached_tokens"
+        when the provider reports prompt-cache hits; None when the endpoint
+        does not return usage at all. finish_reason is the provider's stop reason (``stop``,
         ``tool_calls``, ``length``, ``content_filter``; None when omitted). While
         streaming, content deltas go to on_content and
         reasoning deltas (reasoning_content, e.g. DeepSeek reasoner) go to
@@ -214,3 +235,12 @@ class LLMClient:
                 await stream.close()
             except Exception:  # noqa: BLE001 - cleanup must not replace the outcome
                 pass
+
+
+def build_llm_client(core_config: CoreConfig) -> LLMClient:
+    """Build an LLMClient from one CoreConfig snapshot."""
+    return LLMClient(
+        core_config.api_key,
+        core_config.base_url,
+        user_agent=f"{DEFAULT_USER_AGENT}/{DISPLAY_VERSION}",
+    )

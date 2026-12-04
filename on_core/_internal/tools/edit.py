@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 
-from ..agent import ToolRisk
-from ._base import Tool, absolute_path
+from ..agent import ToolPermission, ToolRisk
+from ._base import PROTECTED_PATH_PARTS, PathRule, Tool, absolute_path
 
 # ---- line endings ---------------------------------------------------------
 
@@ -125,6 +125,11 @@ EDIT_TOOL = Tool(
     },
     func=edit_file,
     risk=ToolRisk.MEDIUM,
+    path_rule=PathRule(
+        ("path",),
+        protected_parts=tuple(PROTECTED_PATH_PARTS),
+        outside_action=ToolPermission.CONFIRM,
+    ),
 )
 
 
@@ -183,4 +188,9 @@ WRITE_TOOL = Tool(
     },
     func=write_file,
     risk=ToolRisk.MEDIUM,
+    path_rule=PathRule(
+        ("path",),
+        protected_parts=tuple(PROTECTED_PATH_PARTS),
+        outside_action=ToolPermission.CONFIRM,
+    ),
 )

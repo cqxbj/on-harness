@@ -4,14 +4,13 @@ Call flow
 ---------
 ::
 
-    SessionRuntime
-      -> make_shell_backend(workspace, CoreConfig.shell_backend_mode)
-      -> ToolManager(shell_backend=backend)
+    ToolManager(workspace, shell_backend_mode=CoreConfig.shell_backend_mode)
+      -> make_shell_backend(workspace, mode)
       -> run_shell(command, ..., shell_executor=backend.executor)
       -> backend.executor.run(command, cwd, timeout_s)
       -> ShellResult -> run_shell formats output / exit code / timeout
 
-``permissions.py`` decides *whether* a tool may run. This module decides *where*
+``tool_policy.py`` decides *whether* a tool may run. This module decides *where*
 and *how* a shell command runs. A sandbox backend therefore replaces only the
 second half; the permission layer never needs platform sandbox details.
 
@@ -40,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from ...config import SHELL_BACKEND_MODE_CHOICES
+from ....config import SHELL_BACKEND_MODE_CHOICES
 from .environment import shell_environment
 
 # Bound taskkill cleanup so a wedged process tree cannot stall the turn.

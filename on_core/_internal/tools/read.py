@@ -5,12 +5,12 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from ..agent import ToolRisk
-from ._base import MAX_OUTPUT_CHARS, Tool, absolute_path
+from ...config import READ_DEFAULT_LIMIT
+from ..agent import ToolPermission, ToolRisk
+from ._base import MAX_OUTPUT_CHARS, PathRule, Tool, absolute_path
 from ._lines import READ_MAX_LINE_CHARS, BinaryFile, ScanCancelled, iter_file_lines
 
 # Shared by `read` and the skill tool's file mode: one page of lines/entries.
-READ_DEFAULT_LIMIT = 5_000
 # One page is bounded by BOTH a line count and a character budget:
 # - the line count lets short-line files (logs, lists) page further per call;
 # - the character budget keeps memory and the model-facing size constant when
@@ -199,4 +199,6 @@ READ_TOOL = Tool(
     },
     func=read_file,
     risk=ToolRisk.LOW,
+    path_rule=PathRule(("path",), outside_action=ToolPermission.CONFIRM),
+    inject=("scan_cancel",),
 )

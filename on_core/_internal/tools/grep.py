@@ -9,8 +9,8 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 
-from ..agent import ToolRisk
-from ._base import Tool, absolute_path
+from ..agent import ToolPermission, ToolRisk
+from ._base import PathRule, Tool, absolute_path
 from ._lines import BinaryFile, ScanCancelled, iter_file_lines
 
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
@@ -292,4 +292,6 @@ GREP_TOOL = Tool(
     },
     func=grep_files,
     risk=ToolRisk.LOW,
+    path_rule=PathRule(("path",), outside_action=ToolPermission.CONFIRM),
+    inject=("scan_cancel",),
 )

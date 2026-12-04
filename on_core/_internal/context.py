@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Literal, NotRequired, TypedDict
+from typing import Awaitable, Literal, NotRequired, Protocol, TypedDict
 
 # ===========================================================================
 # Context data
@@ -73,6 +73,13 @@ class Context:
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
     last_usage_available: bool = False
+    # Cumulative prompt-cache stats over requests that reported them. They
+    # survive compaction and connection switches; /clear starts a new
+    # conversation and resets them. The denominator only counts requests that
+    # actually reported cache stats, so endpoints that omit them never
+    # dilute the ratio.
+    total_cached_tokens: int = 0
+    total_cache_prompt_tokens: int = 0
 
 
 def new_context(
@@ -98,6 +105,17 @@ def get_context_system_prompt(context: Context) -> str:
 def set_context_system_prompt(context: Context, prompt: str) -> None:
     """Replace the system prompt while keeping the conversation history."""
     context.messages[0] = {"role": "system", "content": prompt}
+
+
+def clear_context(context: Context) -> None:
+    """Clear conversation history while preserving the system prompt and limits."""
+    context.messages[:] = context.messages[:1]
+    clear_usage(context)
+    # /clear starts a fresh conversation; session-cumulative cache stats reset
+    # with it. Compaction and connection switches call clear_usage directly and
+    # deliberately keep them.
+    context.total_cached_tokens = 0
+    context.total_cache_prompt_tokens = 0
 
 
 def user_message(text: str) -> UserMessage:
@@ -138,6 +156,52 @@ def has_agent_status(context: Context) -> bool:
     )
 
 
+# History writes go through these named operations. Callers describe the turn
+# event; this module owns message ordering and wire-format invariants.
+def append_user_turn(context: Context, text: str, status_body: str) -> None:
+    """Append a user message and its environment/policy status together."""
+    context.messages.append(user_message(text))
+    context.messages.append(agent_status_message(status_body))
+
+
+def ensure_agent_status(context: Context, status_body: str) -> None:
+    """Re-inject status after compaction removed the current turn's copy."""
+    if not has_agent_status(context):
+        context.messages.append(agent_status_message(status_body))
+
+
+def append_assistant_message(
+    context: Context,
+    message: AssistantMessage,
+) -> None:
+    context.messages.append(message)
+
+
+def append_interrupted_assistant(
+    context: Context,
+    message: AssistantMessage,
+) -> str:
+    """Store a cut-short reply and return its visible text.
+
+    Drop half-emitted tool calls: their arguments may be invalid JSON, and
+    orphan calls without results would poison the next request. A string
+    content is required because the reply is replayed to the provider.
+    """
+    message.pop("tool_calls", None)
+    if message.get("content") is None:
+        message["content"] = ""
+    append_assistant_message(context, message)
+    return message.get("content") or ""
+
+
+def append_tool_result(
+    context: Context,
+    tool_call_id: str | None,
+    content: str,
+) -> None:
+    context.messages.append(tool_result_message(tool_call_id, content))
+
+
 def update_limits(
     context: Context,
     context_window: int,
@@ -170,6 +234,12 @@ def record_usage(context: Context, usage: dict[str, int] | None) -> None:
         return
     context.last_prompt_tokens = usage["prompt_tokens"]
     context.last_completion_tokens = usage["completion_tokens"]
+    # Cache statistics are optional; only some providers expose them. Requests
+    # that report none are left out of the cumulative ratio entirely.
+    cached = usage.get("cached_tokens")
+    if cached is not None:
+        context.total_cached_tokens += cached
+        context.total_cache_prompt_tokens += usage["prompt_tokens"]
     context.last_usage_available = True
 
 
@@ -237,10 +307,19 @@ def _effective_context_tokens(context: Context) -> int:
 
 
 class UsageSnapshot(TypedDict):
-    """Context usage for the UI: measured when the provider reports it."""
+    """Context usage for the UI: measured when the provider reports it.
+
+    ``cached_tokens`` and ``cache_hit_ratio`` are session-cumulative: hits over
+    prompt tokens across every request that reported cache statistics (cached
+    tokens are a subset of prompt tokens on both OpenAI and DeepSeek). The
+    ratio is None until such a request, so the UI can hide the row instead of
+    claiming a 0% hit rate.
+    """
 
     prompt_tokens: int
     completion_tokens: int
+    cached_tokens: int
+    cache_hit_ratio: float | None
     context_tokens: int
     window: int
     ratio: float
@@ -251,9 +330,16 @@ def usage(context: Context) -> UsageSnapshot:
     """Usage snapshot for the UI; reuses _effective_context_tokens."""
     used = _effective_context_tokens(context)
     ratio = used / context.context_window if context.context_window > 0 else 0.0
+    cache_hit_ratio = (
+        context.total_cached_tokens / context.total_cache_prompt_tokens
+        if context.total_cache_prompt_tokens > 0
+        else None
+    )
     return {
         "prompt_tokens": context.last_prompt_tokens,
         "completion_tokens": context.last_completion_tokens,
+        "cached_tokens": context.total_cached_tokens,
+        "cache_hit_ratio": cache_hit_ratio,
         "context_tokens": used,
         "window": context.context_window,
         "ratio": ratio,
@@ -265,13 +351,22 @@ def usage(context: Context) -> UsageSnapshot:
 # Compaction policy
 # ===========================================================================
 
-# Performs one LLM summary request and returns the generated text.
-# Context owns no LLM; the host supplies this capability.
-LLMSummaryRequest = Callable[[list[ChatMessage]], Awaitable[str]]
-# Receives human-readable compaction notices; the caller decides where they go.
-NoteSink = Callable[[str], None]
-# The summary system prompt is caller-injected as well: this module owns no
-# prompt text, only the policy for when and how to compact.
+class SummaryClient(Protocol):
+    """The narrow chat capability needed for one compaction request."""
+
+    def chat(
+        self,
+        model: str,
+        reasoning_effort: str,
+        messages: list[ChatMessage],
+        tools: list[dict[str, object]] | None = None,
+    ) -> Awaitable[
+        tuple[AssistantMessage, dict[str, int] | None, str | None]
+    ]: ...
+
+
+# The model and summary system prompt are caller-injected: this module owns no
+# provider configuration or prompt text, only compaction policy.
 
 # Prefix marking the synthetic summary message, so it is never re-summarized.
 SUMMARY_HEADER = "[Summary of earlier conversation — compacted to save context]"
@@ -337,13 +432,15 @@ def needs_compaction(context: Context) -> bool:
 
 async def summarize_context(
     context: Context,
-    llm_summary_request: LLMSummaryRequest,
+    client: SummaryClient,
+    model: str,
     compaction_prompt: str,
 ) -> CompactionResult:
     """Summarize earlier history and keep the smallest valid tail.
 
-    ``compaction_prompt`` is the system prompt for the summary request; the
-    caller owns the text, this module only builds the request around it.
+    ``client`` and ``model`` supply one summary-only chat request.
+    ``compaction_prompt`` is the system prompt; the caller owns the text, while
+    this module builds the request around it.
 
     The tail is the newest message, or the whole newest tool round when the
     newest message is a tool result (splitting a call from its results would
@@ -383,14 +480,16 @@ async def summarize_context(
     try:
         # Utility request: no tools and no thinking. The prompt controls length;
         # a fixed max_tokens could silently truncate the summary.
-        summary = (
-            await llm_summary_request(
-                [
-                    {"role": "system", "content": compaction_prompt},
-                    {"role": "user", "content": _summary_transcript(old)},
-                ]
-            )
-        ).strip()
+        assistant_message, _, _ = await client.chat(
+            model,
+            "none",
+            [
+                {"role": "system", "content": compaction_prompt},
+                {"role": "user", "content": _summary_transcript(old)},
+            ],
+            tools=None,
+        )
+        summary = (assistant_message.get("content") or "").strip()
     except Exception as exc:
         return CompactionResult(error=f"{type(exc).__name__}: {exc}")
 
