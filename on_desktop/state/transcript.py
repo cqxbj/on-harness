@@ -8,6 +8,8 @@ module has no Flet dependency -- it is testable as plain state logic.
 Turn-loop rules:
   * one assistant block owns a turn's tool loop; intermediate replies fold
     into it as committed segments, tool runs nest inside it in time order;
+  * write/edit calls never join a run -- each owns a card so the change
+    itself stays readable in the transcript;
   * the final answer keeps its own card;
   * user messages and notes are turn boundaries.
 """
@@ -19,6 +21,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 STREAM_INTERVAL_SECONDS = 0.05
+
+# Tools that change workspace content get their own card in the transcript so
+# the edit itself stays readable; every other tool folds into a run summary.
+CONTENT_TOOLS = frozenset({"write", "edit"})
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +180,17 @@ def add_tool(
     assert isinstance(loop, AssistantItem)  # loop blocks are assistant items
     call = ToolCall(call_id, name, args)
     body = list(loop.body)
-    if body and isinstance(body[-1], ToolGroup):
-        body[-1] = replace(body[-1], calls=[*body[-1].calls, call])
+    last = body[-1] if body else None
+    # A content tool is always its own group, and a run never continues past
+    # one: write/edit cards stay standalone and in time order.
+    standalone = name in CONTENT_TOOLS
+    last_standalone = (
+        isinstance(last, ToolGroup)
+        and bool(last.calls)
+        and last.calls[-1].name in CONTENT_TOOLS
+    )
+    if isinstance(last, ToolGroup) and not standalone and not last_standalone:
+        body[-1] = replace(last, calls=[*last.calls, call])
     else:
         body.append(ToolGroup([call]))
     items[loop_i] = replace(loop, body=body, live=None)

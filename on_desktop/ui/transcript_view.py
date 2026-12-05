@@ -27,6 +27,16 @@ from .theme import DEFAULT_CONTENT_WIDTH, Palette
 # assistant block, so it needs no transcript gap of its own.
 GAP_TURN = 26
 
+# A folded change card shows a clipped taste of the diff and cannot scroll;
+# opening it reveals the whole diff in a taller, scrollable pane.
+CHANGE_PREVIEW_COLLAPSED = 12
+CHANGE_MAX_HEIGHT_COLLAPSED = 210
+CHANGE_MAX_HEIGHT_EXPANDED = 420
+# Arguments/results scroll inside the card once they pass this height. The
+# arguments section opens as a short preview and grows on demand.
+DETAIL_MAX_HEIGHT = 280
+DETAIL_PREVIEW_HEIGHT = 96
+
 
 def _icon_for_tool(name: str) -> ft.IconData:
     if name == "shell":
@@ -167,70 +177,159 @@ def _tool_failed(output: str | None) -> bool:
     return output is not None and output.lstrip().startswith("Error:")
 
 
-def _diff_preview_line(
-    prefix: str, text: str, color: str, palette: Palette
+def _diff_pane(
+    label: str,
+    lines: list[str],
+    sign: str,
+    color: str,
+    palette: Palette,
+    *,
+    expanded: bool,
+    chars_per_line: int = 45,
 ) -> ft.Container:
-    return ft.Container(
-        content=ft.Text(
-            f"{prefix} {text}",
+    """One side of a change: a clipped preview, or a scrollable full diff."""
+    shown = lines if expanded else lines[:CHANGE_PREVIEW_COLLAPSED]
+    hidden = len(lines) - len(shown)
+    visual_lines = 0
+    if shown:
+        text = "\n".join(f"{sign} {line}" if line else sign for line in shown)
+        # Estimate wrapped rows for the pane's width so the visible box stays
+        # proportional to the content until it reaches its cap.
+        visual_lines = (
+            sum(
+                max(1, (len(line) + chars_per_line - 1) // chars_per_line)
+                for line in shown
+            )
+            or 1
+        )
+        height = min(
+            (
+                CHANGE_MAX_HEIGHT_EXPANDED
+                if expanded
+                else CHANGE_MAX_HEIGHT_COLLAPSED
+            ),
+            max(24, visual_lines * 16 + 2),
+        )
+        # One Text, not one control per line: the full file may be long.
+        text_control = ft.Text(
+            text,
             size=11,
             color=color,
             font_family="monospace",
             selectable=True,
-        ),
-        bgcolor=ft.Colors.with_opacity(0.10, color),
-        border_radius=4,
-        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-    )
-
-
-def _change_preview(
-    call: ToolCall, palette: Palette, limit: int
-) -> ft.Control | None:
-    """Compact inline change block for write/edit tool cards."""
-    rows: list[ft.Control] = []
-    hidden = 0
-    if call.name == "write":
-        lines = str(call.args.get("content") or "").splitlines()
-        shown = lines[:limit]
-        rows = [
-            _diff_preview_line("+", line, palette.green, palette)
-            for line in shown
-        ]
-        hidden = len(lines) - len(shown)
-    elif call.name == "edit":
-        old_lines = str(call.args.get("oldString") or "").splitlines()
-        new_lines = str(call.args.get("newString") or "").splitlines()
-        old_shown = old_lines[: max(0, limit // 2)]
-        new_shown = new_lines[: limit - len(old_shown)]
-        rows = [
-            _diff_preview_line("-", line, palette.red, palette)
-            for line in old_shown
-        ]
-        rows.extend(
-            _diff_preview_line("+", line, palette.green, palette)
-            for line in new_shown
         )
-        hidden = (
-            len(old_lines)
-            - len(old_shown)
-            + len(new_lines)
-            - len(new_shown)
-        )
+        if expanded:
+            body: ft.Control = ft.Column(
+                [text_control],
+                spacing=0,
+                tight=True,
+                scroll=ft.ScrollMode.AUTO,
+                height=height,
+            )
+        else:
+            # Folded: no scrolling. The tail stays behind the expand toggle.
+            body = ft.Container(
+                content=text_control,
+                height=height,
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            )
     else:
-        return None
-    if not rows:
-        return None
+        body = ft.Text("—", size=11, color=palette.text_tertiary)
+    count = f"{len(lines)} line{'s' if len(lines) != 1 else ''}"
+    empty = not lines
+    children: list[ft.Control] = [
+        ft.Text(
+            f"{label} · {count}" if lines else f"{label} · none",
+            size=10,
+            weight=ft.FontWeight.W_600,
+            color=palette.text_tertiary if empty else color,
+        ),
+        body,
+    ]
     if hidden:
-        rows.append(
+        children.append(
             ft.Text(
                 f"… {hidden} more lines",
-                size=11,
+                size=10,
+                color=palette.text_tertiary,
+            )
+        )
+    elif not expanded and visual_lines * 16 + 2 > CHANGE_MAX_HEIGHT_COLLAPSED:
+        # Very long lines can overflow the folded box before the line cap;
+        # tell the user the rest is one click away.
+        children.append(
+            ft.Text(
+                "… expand to see the rest",
+                size=10,
                 color=palette.text_tertiary,
             )
         )
     return ft.Container(
-        content=ft.Column(rows, spacing=1, tight=True),
+        content=ft.Column(children, spacing=4, tight=True),
+        bgcolor=(
+            palette.code_bg
+            if empty
+            else ft.Colors.with_opacity(0.06, color)
+        ),
+        border_radius=6,
+        padding=ft.Padding.all(8),
+        expand=True,
+    )
+
+
+def _change_preview(
+    call: ToolCall, palette: Palette, *, expanded: bool
+) -> ft.Control | None:
+    """Change preview for write/edit cards: edit splits into two panes."""
+    if call.name == "write":
+        removed: list[str] = []
+        added = str(call.args.get("content") or "").splitlines()
+    elif call.name == "edit":
+        removed = str(call.args.get("oldString") or "").splitlines()
+        added = str(call.args.get("newString") or "").splitlines()
+    else:
+        return None
+    if not removed and not added:
+        return None
+    if call.name == "edit":
+        panes: list[ft.Control] = [
+            _diff_pane(
+                "Removed",
+                removed,
+                "-",
+                palette.red,
+                palette,
+                expanded=expanded,
+            ),
+            _diff_pane(
+                "Added",
+                added,
+                "+",
+                palette.green,
+                palette,
+                expanded=expanded,
+            ),
+        ]
+    else:
+        # A write is all additions: one full-width pane reads better than an
+        # empty Removed column and keeps the wider measure.
+        panes = [
+            _diff_pane(
+                "Added",
+                added,
+                "+",
+                palette.green,
+                palette,
+                expanded=expanded,
+                chars_per_line=100,
+            )
+        ]
+    return ft.Container(
+        content=ft.Row(
+            panes,
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        ),
         margin=ft.Margin.only(left=26, top=2),
     )
 
@@ -264,27 +363,115 @@ def _tool_status(call: ToolCall, palette: Palette) -> ft.Row:
     )
 
 
+def _detail_toggle(
+    label: str,
+    open_: bool,
+    on_click: Callable[[], None],
+    palette: Palette,
+) -> ft.Container:
+    """Compact section header that folds its detail block away."""
+    return ft.Container(
+        content=ft.Row(
+            [
+                ft.Text(label, size=11, color=palette.text_tertiary),
+                ft.Container(expand=True),
+                ft.Icon(
+                    ft.Icons.EXPAND_LESS if open_ else ft.Icons.EXPAND_MORE,
+                    size=14,
+                    color=palette.text_tertiary,
+                ),
+            ],
+            spacing=4,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        on_click=lambda _e: on_click(),
+        padding=ft.Padding.symmetric(vertical=2),
+        border_radius=6,
+        ink=True,
+    )
+
+
+def _detail_block(
+    text: str,
+    palette: Palette,
+    *,
+    max_height: int | None = DETAIL_MAX_HEIGHT,
+    scroll: bool = True,
+) -> ft.Container:
+    """Code block for arguments and results.
+
+    ``max_height=None`` lays the text out whole; otherwise the block clips
+    when folded and scrolls when opened. Only explicitly opened sections own
+    a scroll surface, so the transcript keeps the wheel everywhere else.
+    """
+    # JSON-escaped write bodies contain few real newlines but wrap in the
+    # card; estimate visual lines at roughly 100 monospace chars per row.
+    visual_lines = sum(
+        max(1, (len(line) + 99) // 100) for line in text.splitlines()
+    ) or 1
+    height = (
+        None
+        if max_height is None
+        else min(max_height, max(28, visual_lines * 16 + 4))
+    )
+    text_control = ft.Text(
+        text,
+        size=11,
+        color=palette.text_secondary,
+        font_family="monospace",
+        selectable=True,
+    )
+    if scroll:
+        body: ft.Control = ft.Column(
+            [text_control],
+            spacing=0,
+            tight=True,
+            scroll=ft.ScrollMode.AUTO,
+            height=height,
+        )
+    elif height is None:
+        body = text_control
+    else:
+        body = ft.Container(
+            content=text_control,
+            height=height,
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+        )
+    return ft.Container(
+        content=body,
+        bgcolor=palette.code_bg,
+        border_radius=8,
+        padding=ft.Padding.all(10),
+    )
+
+
 @ft.component
 def ToolCallView(
     call: ToolCall, palette: Palette, preview_chars: int, divided: bool
 ):
     expanded, set_expanded = ft.use_state(False)
+    show_arguments, set_show_arguments = ft.use_state(False)
     details: list[ft.Control] = []
     if expanded:
+        # Arguments opens as a short preview so the diff keeps the space;
+        # expanding the section is one click away.
         details.extend(
             [
-                ft.Text("Arguments", size=11, color=palette.text_tertiary),
-                ft.Container(
-                    content=ft.Text(
-                        format_tool_args(call.args),
-                        size=11,
-                        color=palette.text_secondary,
-                        font_family="monospace",
-                        selectable=True,
+                _detail_toggle(
+                    "Arguments",
+                    show_arguments,
+                    lambda: set_show_arguments(not show_arguments),
+                    palette,
+                ),
+                _detail_block(
+                    format_tool_args(call.args),
+                    palette,
+                    max_height=(
+                        DETAIL_MAX_HEIGHT
+                        if show_arguments
+                        else DETAIL_PREVIEW_HEIGHT
                     ),
-                    bgcolor=palette.code_bg,
-                    border_radius=8,
-                    padding=ft.Padding.all(10),
+                    scroll=show_arguments,
                 ),
             ]
         )
@@ -292,17 +479,11 @@ def ToolCallView(
             details.extend(
                 [
                     ft.Text("Result", size=11, color=palette.text_tertiary),
-                    ft.Container(
-                        content=ft.Text(
-                            preview(call.output, preview_chars),
-                            size=11,
-                            color=palette.text_secondary,
-                            font_family="monospace",
-                            selectable=True,
-                        ),
-                        bgcolor=palette.code_bg,
-                        border_radius=8,
-                        padding=ft.Padding.all(10),
+                    _detail_block(
+                        preview(call.output, preview_chars),
+                        palette,
+                        max_height=None,
+                        scroll=False,
                     ),
                 ]
             )
@@ -373,11 +554,33 @@ def ToolCallView(
             ink=True,
         )
     ]
-    change = _change_preview(
-        call, palette, 30 if expanded else 6
-    )
+    change = _change_preview(call, palette, expanded=expanded)
     if change is not None:
         body.append(change)
+    # A failure is the one result that matters while the card is folded: show
+    # it without making the user open the card to find out what went wrong.
+    if (
+        not expanded
+        and call.output is not None
+        and _tool_failed(call.output)
+    ):
+        body.append(
+            ft.Container(
+                content=ft.Text(
+                    preview(call.output, preview_chars),
+                    size=11,
+                    color=palette.red,
+                    font_family="monospace",
+                    selectable=True,
+                    max_lines=4,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                bgcolor=ft.Colors.with_opacity(0.08, palette.red),
+                border_radius=6,
+                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                margin=ft.Margin.only(left=26, top=2),
+            )
+        )
     body.append(
         ft.Column(
             details,
@@ -397,10 +600,68 @@ def ToolCallView(
     )
 
 
+def _group_mix(calls: list[ToolCall]) -> str:
+    """First-seen tool mix for a collapsed run: ``read ×2 · grep · shell``."""
+    counts: dict[str, int] = {}
+    for call in calls:
+        label = (
+            str(call.args.get("agent") or "agent")
+            if call.name == "subagent"
+            else call.name
+        )
+        counts[label] = counts.get(label, 0) + 1
+    return " · ".join(
+        f"{label} ×{count}" if count > 1 else label
+        for label, count in counts.items()
+    )
+
+
+def _group_status(calls: list[ToolCall], palette: Palette) -> ft.Row:
+    """Aggregate status for a run: live activity, failures, or all clear."""
+    running = [call for call in calls if call.output is None]
+    failed = [call for call in calls if _tool_failed(call.output)]
+    controls: list[ft.Control] = []
+    if running:
+        if len(running) > 1:
+            label = f"{len(running)} running"
+        elif running[0].name == "subagent":
+            label = f"Running {running[0].args.get('agent') or 'agent'}"
+        else:
+            label = f"Running {running[0].name}"
+        controls.extend(
+            [
+                ft.ProgressRing(
+                    width=13, height=13, stroke_width=2, color=palette.accent
+                ),
+                ft.Text(label, size=11, color=palette.accent),
+            ]
+        )
+    if failed:
+        controls.extend(
+            [
+                ft.Icon(ft.Icons.ERROR_OUTLINE, size=15, color=palette.red),
+                ft.Text(f"{len(failed)} failed", size=11, color=palette.red),
+            ]
+        )
+    if not controls:
+        controls.append(
+            ft.Icon(
+                ft.Icons.CHECK_CIRCLE_OUTLINE, size=15, color=palette.green
+            )
+        )
+    return ft.Row(
+        controls,
+        spacing=4,
+        tight=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
+
 @ft.component
 def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
-    # Runs start expanded so tool activity stays visible while it happens.
-    expanded, set_expanded = ft.use_state(True)
+    # A run is a summary by default: one live overview line, every call one
+    # click away. Expanding is sticky, so it survives streaming updates.
+    expanded, set_expanded = ft.use_state(False)
     multiple = len(group.calls) > 1
     subagents_only = all(call.name == "subagent" for call in group.calls)
     return ft.Container(
@@ -424,10 +685,19 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
                                     if subagents_only
                                     else f"{len(group.calls)} tools"
                                 ),
-                                size=11,
-                                color=palette.text_secondary,
+                                size=12,
+                                weight=ft.FontWeight.W_500,
+                                color=palette.text,
                             ),
-                            ft.Container(expand=True),
+                            ft.Text(
+                                _group_mix(group.calls),
+                                size=11,
+                                color=palette.text_tertiary,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                expand=True,
+                            ),
+                            _group_status(group.calls, palette),
                             ft.Icon(
                                 ft.Icons.EXPAND_LESS
                                 if expanded
@@ -436,13 +706,14 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
                                 color=palette.text_tertiary,
                             ),
                         ],
-                        spacing=6,
+                        spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     on_click=lambda _e: set_expanded(not expanded),
-                    padding=ft.Padding.symmetric(horizontal=14, vertical=5),
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=7),
                     visible=multiple,
                     ink=True,
+                    border_radius=12,
                 ),
                 ft.Column(
                     [
@@ -457,7 +728,7 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
                     ],
                     spacing=0,
                     tight=True,
-                    visible=expanded,
+                    visible=expanded or not multiple,
                 ),
             ],
             spacing=0,
