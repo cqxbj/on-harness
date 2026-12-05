@@ -53,6 +53,7 @@ class UiState:
     agent_names: tuple[str, ...] = ()
     agent_name: str = ""
     effort: str = ""
+    web_search_enabled: bool = False
     usage: UsageSnapshot | None = None
     activity: ActivitySnapshot = ActivitySnapshot()
     title: str = "New conversation"

@@ -18,6 +18,8 @@ from .read import READ_TOOL
 from .shell import SHELL_TOOL
 from .skill import SKILL_TOOL
 from .subagent import SubagentRunner
+from .web_fetch import WEB_FETCH_TOOL
+from .web_search import WEB_SEARCH_TOOL
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -35,11 +37,18 @@ def default_tools() -> list[Tool]:
         READ_TOOL,
         GLOB_TOOL,
         GREP_TOOL,
+        WEB_SEARCH_TOOL,
+        WEB_FETCH_TOOL,
         EDIT_TOOL,
         WRITE_TOOL,
         SHELL_TOOL,
         SKILL_TOOL,
     ]
+
+
+# Tools that a session can hide at runtime (web search is opt-in per session).
+# Kept as names so the runtime can disable them without importing tool modules.
+WEB_TOOL_NAMES = frozenset({WEB_SEARCH_TOOL.name, WEB_FETCH_TOOL.name})
 
 
 # Keys the manager injects according to each Tool's ``inject`` declaration.

@@ -63,6 +63,9 @@ Commands
         Change the active AgentProfile; unknown names raise ValueError.
     set_reasoning_effort(effort: str) -> None
         Change the dynamic session option; CoreConfig is not replaced or saved.
+    set_web_search_enabled(enabled: bool) -> None
+        Opt in/out of the web tools for this session; they are hidden from the
+        model's tool schemas while disabled. Takes effect on the next turn.
     apply_config(core_config: CoreConfig) -> None
         Apply one core config snapshot.
 
@@ -102,7 +105,11 @@ from ._internal.session import SessionRuntime as _SessionRuntime
 from ._internal.session import SessionSnapshot
 from ._internal.skills import SkillInfo
 from .callbacks import UIBridge
-from .config import REASONING_EFFORT_DEFAULT, CoreConfig
+from .config import (
+    REASONING_EFFORT_DEFAULT,
+    WEB_SEARCH_DEFAULT_ENABLED,
+    CoreConfig,
+)
 
 __all__ = [
     "AgentProfile",
@@ -166,6 +173,9 @@ class Session:
     def set_reasoning_effort(self, effort: str) -> None:
         self._runtime.set_reasoning_effort(effort)
 
+    def set_web_search_enabled(self, enabled: bool) -> None:
+        self._runtime.set_web_search_enabled(enabled)
+
     def apply_config(self, core_config: CoreConfig) -> None:
         self._runtime.apply_config(core_config)
 
@@ -190,6 +200,7 @@ def create_session(
     workspace: Path,
     agents: dict[str, AgentProfile] | None = None,
     reasoning_effort: str = REASONING_EFFORT_DEFAULT,
+    web_search_enabled: bool = WEB_SEARCH_DEFAULT_ENABLED,
 ) -> Session:
     """Assemble the core parts, inject them, and expose the public Session."""
     runtime = _assemble_session(
@@ -198,5 +209,6 @@ def create_session(
         parent_id=None,
         agents=agents,
         reasoning_effort=reasoning_effort,
+        web_search_enabled=web_search_enabled,
     )
     return Session(runtime)

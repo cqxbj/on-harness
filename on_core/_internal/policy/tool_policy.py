@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..agent import ApprovalMode, ToolPermission, ToolRisk
-from ..tools import SHELL_TOOL_NAME, Tool
+from ..tools import SHELL_TOOL_NAME, WEB_TOOL_NAMES, Tool
 from .hook import PreToolUseEvent
 from .tool_policy_tables import (
     DANGEROUS_SHELL_PATTERNS,
@@ -114,6 +114,20 @@ def _shell_outside(command: str, workspace: Path) -> bool:
 def check_tool_exists(event: PreToolUseEvent) -> str | None:
     if event.tool_context.tool_manager.get(event.name) is None:
         return f"Error: unknown tool {event.name}"
+    return None
+
+
+def check_web_enabled(event: PreToolUseEvent) -> str | None:
+    """Reject web tools when the session's web opt-in is off.
+
+    The tools stay in the model's schema (keeps the request prefix stable);
+    this execution-time gate is the actual capability boundary.
+    """
+    if (
+        not event.tool_context.web_search_enabled
+        and event.name in WEB_TOOL_NAMES
+    ):
+        return f"Error: tool '{event.name}' is disabled for this session"
     return None
 
 

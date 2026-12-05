@@ -56,7 +56,17 @@ runtimes with their own context and model loop.
 ## What's already working
 
 - **Turn loop and tools.** Streams model output and runs the built-in `read`,
-  `write`, `edit`, `glob`, `grep`, and `shell` tools, with bounded output.
+  `write`, `edit`, `glob`, `grep`, `shell`, `web_search`, and `web_fetch` tools,
+  with bounded output.
+- **Web access (opt-in).** Each conversation has a **Web** toggle in the
+  composer; new conversations start with it off, so the model sees
+  `web_search: off` and web tool calls are rejected by a policy hook (the tools
+  stay in the schema to keep the request prefix stable). Turn it on to use
+  `web_search` (keyless `ddgs` metasearch) and `web_fetch` (one public URL as
+  bounded Markdown via `httpx` + `trafilatura`). Both are read-only and run in
+  `build` and `plan`. Queries and fetched pages go to public search engines and
+  websites, so they are not private; fetch refuses localhost/private hosts and
+  caps size, redirects, and time. No JavaScript rendering, PDFs, or login pages.
 - **Permission layer.** Every call passes a `pre_tool_use` check: `build` runs
   file tools and sandboxed shells, `plan` is read-only.
 - **Shell sandbox.** macOS seatbelt confinement; the default `require` mode

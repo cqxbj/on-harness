@@ -6,7 +6,7 @@ import asyncio
 import json
 
 from ...callbacks import UIBridge
-from ...config import SUBAGENT_MAX_PARALLEL
+from ...config import PARALLEL_TOOL_MAX, SUBAGENT_MAX_PARALLEL
 from ..agent import AgentProfile
 from ..context import (
     Context,
@@ -132,14 +132,17 @@ async def run_turn(
     ) -> None:
         """Run one assistant reply's tool calls and append their results.
 
-        Ordinary tools run one at a time, in reply order. Subagent calls are
-        collected and only launched after every ordinary tool has finished, up
-        to SUBAGENT_MAX_PARALLEL at a time. Results join the history as they
-        complete: ordinary tools first, then each subagent batch. On
-        cancellation every unanswered call still gets a result, so the history
-        never leaves a tool call without its tool message.
+        Serial tools run one at a time, in reply order. PARALLEL (read-only)
+        calls run concurrently in place: consecutive ones are batched up to
+        PARALLEL_TOOL_MAX, and a serial/deferred call flushes the pending batch
+        first so results keep the model's emitted order. DEFERRED_BATCH
+        (subagent) calls are collected and launched after everything else, up
+        to SUBAGENT_MAX_PARALLEL at a time. On cancellation every unanswered
+        call still gets a result, so the history never leaves a tool call
+        without its tool message.
         """
         subagent_calls: list[ToolCall] = []
+        parallel_pending: list[ToolCall] = []
         answered: set[str | None] = set()
         tasks: list[asyncio.Task[tuple[str | None, str]]] = []
 
@@ -147,37 +150,55 @@ async def run_turn(
             answered.add(tool_call_id)
             append_tool_result(context, tool_call_id, result)
 
+        async def run_batch(batch: list[ToolCall]) -> None:
+            # Run a batch concurrently; a failing task becomes Error text
+            # instead of aborting the batch. Results are recorded in the
+            # batch's (emitted) order, not completion order. `tasks` tracks the
+            # in-flight batch so the cancellation salvage below can settle it.
+            nonlocal tasks
+            tasks = [
+                asyncio.create_task(_execute_tool_call(call)) for call in batch
+            ]
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            for call, outcome in zip(batch, outcomes):
+                if isinstance(outcome, BaseException):
+                    record(
+                        call.get("id"),
+                        f"Error: {type(outcome).__name__}: {outcome}",
+                    )
+                else:
+                    record(*outcome)
+
+        async def flush_parallel() -> None:
+            while parallel_pending:
+                batch = parallel_pending[:PARALLEL_TOOL_MAX]
+                del parallel_pending[:PARALLEL_TOOL_MAX]
+                await run_batch(batch)
+
         try:
-            # One pass: run ordinary tools now, defer batched tools to the end.
+            # One pass: serial tools run now, PARALLEL calls batch in place,
+            # deferred (subagent) calls are collected for the end.
             for call in tool_calls:
                 tool = tool_context.tool_manager.get(_tool_call_name(call))
                 if (
                     tool is not None
                     and tool.schedule is ToolSchedule.DEFERRED_BATCH
                 ):
+                    await flush_parallel()
                     subagent_calls.append(call)
+                elif tool is not None and tool.schedule is ToolSchedule.PARALLEL:
+                    parallel_pending.append(call)
                 else:
+                    await flush_parallel()
                     tool_call_id, result = await _execute_tool_call(call)
                     record(tool_call_id, result)
+            await flush_parallel()
 
-            # Launch the deferred subagents concurrently, capped per batch. A
-            # failing task becomes Error text instead of aborting the batch;
+            # Launch the deferred subagents concurrently, capped per batch;
             # each batch is recorded before the next one starts.
             for start in range(0, len(subagent_calls), SUBAGENT_MAX_PARALLEL):
                 batch = subagent_calls[start : start + SUBAGENT_MAX_PARALLEL]
-                tasks = [
-                    asyncio.create_task(_execute_tool_call(call))
-                    for call in batch
-                ]
-                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-                for call, outcome in zip(batch, outcomes):
-                    if isinstance(outcome, BaseException):
-                        record(
-                            call.get("id"),
-                            f"Error: {type(outcome).__name__}: {outcome}",
-                        )
-                    else:
-                        record(*outcome)
+                await run_batch(batch)
         except asyncio.CancelledError:
             # The turn was cancelled. gather settles every task before
             # propagating it, so finished results are salvaged here and every

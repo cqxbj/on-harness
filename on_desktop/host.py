@@ -220,6 +220,7 @@ class DesktopHost:
             agent_names=view.agent_names,
             agent_name=view.agent_name,
             effort=view.reasoning_effort,
+            web_search_enabled=view.web_search_enabled,
             # Hide usage until the conversation starts: before the first message
             # there is no real usage, only the system-prompt estimate, which would
             # otherwise show a token count before the user has said anything.
@@ -663,6 +664,15 @@ class DesktopHost:
             return
         try:
             self.session.set_reasoning_effort(effort)
+        except ValueError:
+            return
+        self._refresh()
+
+    def set_web_search(self, enabled: bool) -> None:
+        if self.active.busy or self._closing:
+            return
+        try:
+            self.session.set_web_search_enabled(bool(enabled))
         except ValueError:
             return
         self._refresh()

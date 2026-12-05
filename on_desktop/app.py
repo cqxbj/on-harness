@@ -147,8 +147,6 @@ def App(host: DesktopHost):
                 palette,
                 content_width=content_width,
                 max_input_lines=input_lines,
-                model=ui.model_name,
-                on_model=host.open_settings,
                 on_mention=host.insert_mention,
                 status=(
                     status_pill(
@@ -156,7 +154,8 @@ def App(host: DesktopHost):
                         usage=ui.usage,
                         activity=ui.activity,
                         shell_backend=ui.shell_backend,
-                        compact=content_width < 760,
+                        model_name=ui.model_name,
+                        on_model=host.open_settings,
                     )
                     if ui.configured
                     else None
@@ -166,12 +165,14 @@ def App(host: DesktopHost):
                 agent_names=ui.agent_names,
                 agent_name=ui.agent_name,
                 effort=ui.effort,
+                web_search_enabled=ui.web_search_enabled,
                 seed_nonce=seed[0],
                 seed_text=seed[1],
                 on_send=lambda: launch(host.send_current),
                 on_stop=host._cancel_current,
                 on_agent=host.set_agent,
                 on_effort=host.set_reasoning_effort,
+                on_web_search=host.set_web_search,
                 on_change=host.on_composer_change,
                 register_input=register_input,
             ),

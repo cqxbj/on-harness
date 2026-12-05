@@ -18,3 +18,6 @@ class ToolCallContext:
     tool_manager: ToolManager
     approval: ApprovalMode
     confirm: ConfirmTool
+    # Per-session web opt-in; the web tools stay in the schema but calls are
+    # rejected when this is false.
+    web_search_enabled: bool = True

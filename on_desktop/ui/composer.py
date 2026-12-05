@@ -1,4 +1,4 @@
-"""Floating composer widget: input, autocomplete, agent/effort/model chips.
+"""Floating composer widget: input, autocomplete, agent/effort/web chips.
 
 The composer input stays uncontrolled (constant ``value`` prop) so IME
 composition is never disturbed; clearing or filling it remounts the field under
@@ -78,8 +78,6 @@ def ComposerView(
     *,
     content_width: int = DEFAULT_CONTENT_WIDTH,
     max_input_lines: int = 8,
-    model: str = "",
-    on_model: Callable[[], None] | None = None,
     on_mention: Callable[[], None] | None = None,
     status: ft.Control | None = None,
     busy: bool,
@@ -87,12 +85,14 @@ def ComposerView(
     agent_names: tuple[str, ...],
     agent_name: str,
     effort: str,
+    web_search_enabled: bool,
     seed_nonce: int,
     seed_text: str,
     on_send: Callable[[], None],
     on_stop: Callable[[], None],
     on_agent: Callable[[str], None],
     on_effort: Callable[[str], None],
+    on_web_search: Callable[[bool], None],
     on_change: Callable[[str], None],
     register_input: Callable[[ft.TextField], None],
 ):
@@ -103,13 +103,21 @@ def ComposerView(
             on_send()
 
     locked = busy or not configured
+    compact = content_width < 760
     hint = (
         _BUSY_HINT
         if busy
         else (_SEND_HINT if configured else _UNCONFIGURED_HINT)
     )
 
-    def chip(icon: ft.IconData, label: str, color: str) -> ft.Container:
+    def chip(
+        icon: ft.IconData,
+        label: str,
+        color: str,
+        *,
+        tooltip: str | None = None,
+        on_click: Callable[[ft.ControlEvent], None] | None = None,
+    ) -> ft.Container:
         return ft.Container(
             content=ft.Row(
                 [
@@ -128,6 +136,9 @@ def ComposerView(
             border_radius=999,
             padding=ft.Padding.symmetric(horizontal=10, vertical=5),
             bgcolor=palette.surface_raised,
+            tooltip=tooltip,
+            on_click=on_click,
+            ink=on_click is not None,
         )
 
     agent_items = [
@@ -139,35 +150,202 @@ def ComposerView(
         )
         for name in agent_names
     ]
-    # The model is informational here, not a dropdown: the chip shows which
-    # endpoint answers and opens connection settings when clicked.
-    compact = content_width < 760
-    model_label = model or "No model"
-    model_limit = 22 if compact else 28
-    if len(model_label) > model_limit:
-        model_label = f"{model_label[: model_limit - 1]}…"
-    model_chip = ft.Container(
+    # Web search is a per-session on/off toggle, not a menu: the accent border
+    # and icon show the current opt-in state.
+    web_on = web_search_enabled
+    web_chip = ft.Container(
         content=ft.Row(
             [
                 ft.Icon(
-                    ft.Icons.MEMORY, size=14, color=palette.text_tertiary
+                    ft.Icons.PUBLIC,
+                    size=15,
+                    color=palette.accent if web_on else palette.text_tertiary,
                 ),
-                ft.Text(
-                    model_label,
-                    size=11,
-                    color=palette.text_tertiary,
-                    max_lines=1,
-                ),
+                ft.Text("Web", size=11, color=palette.text_secondary),
             ],
             spacing=5,
             tight=True,
         ),
-        border=ft.Border.all(1, palette.border),
+        border=ft.Border.all(
+            1, palette.accent if web_on else palette.border
+        ),
         border_radius=999,
         padding=ft.Padding.symmetric(horizontal=10, vertical=5),
-        tooltip=model or "Model settings",
-        on_click=(lambda _e: on_model()) if on_model is not None else None,
-        ink=on_model is not None,
+        bgcolor=palette.surface_raised,
+        tooltip="Web search on" if web_on else "Web search off",
+        on_click=(None if locked else (lambda _e: on_web_search(not web_on))),
+        ink=not locked,
+    )
+    effort_choices = REASONING_EFFORT_CHOICES
+    effort_index = (
+        effort_choices.index(effort) if effort in effort_choices else 0
+    )
+    effort_labels = {
+        "none": "None",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
+        "xhigh": "XHigh",
+        "max": "Max",
+    }
+    # Floating level rail: one full-height band per level (Max at the top),
+    # with a footer naming the control and the current level. A groove +
+    # gradient fill form one continuous track; the current level gets a
+    # glowing slider thumb.
+    row_height = 34
+    levels = list(reversed(effort_choices))
+    effort_items: list[ft.Control] = []
+    for position, value in enumerate(levels):
+        index = effort_choices.index(value)
+        selected = index == effort_index
+        filled = index <= effort_index
+        label = effort_labels.get(value, value.title())
+        label_color = (
+            palette.accent
+            if selected
+            else (
+                palette.text_secondary
+                if filled
+                else palette.text_tertiary
+            )
+        )
+        if position == 0:
+            groove_radius = ft.BorderRadius.only(top_left=6, top_right=6)
+        elif position == len(levels) - 1:
+            groove_radius = ft.BorderRadius.only(bottom_left=6, bottom_right=6)
+        else:
+            groove_radius = ft.BorderRadius.all(0)
+        groove = ft.Container(
+            width=12,
+            height=row_height,
+            bgcolor=palette.surface_hover,
+            border_radius=groove_radius,
+        )
+        rail_controls: list[ft.Control] = [groove]
+        if filled:
+            fill_top = index == effort_index
+            fill_bottom = index == 0
+            if fill_top and fill_bottom:
+                fill_radius = ft.BorderRadius.all(3)
+            elif fill_top:
+                fill_radius = ft.BorderRadius.only(top_left=3, top_right=3)
+            elif fill_bottom:
+                fill_radius = ft.BorderRadius.only(
+                    bottom_left=3, bottom_right=3
+                )
+            else:
+                fill_radius = ft.BorderRadius.all(0)
+            rail_controls.append(
+                ft.Container(
+                    width=6,
+                    height=row_height,
+                    border_radius=fill_radius,
+                    bgcolor=ft.Colors.with_opacity(
+                        0.55 + 0.45 * (index + 1) / len(effort_choices),
+                        palette.accent,
+                    ),
+                )
+            )
+        if selected:
+            rail_controls.append(
+                ft.Container(
+                    width=26,
+                    height=26,
+                    border_radius=13,
+                    bgcolor=ft.Colors.with_opacity(0.22, palette.accent),
+                )
+            )
+            rail_controls.append(
+                ft.Container(
+                    width=18,
+                    height=18,
+                    border_radius=9,
+                    bgcolor=palette.surface_raised,
+                    border=ft.Border.all(2, palette.accent),
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Container(
+                        width=6,
+                        height=6,
+                        border_radius=3,
+                        bgcolor=palette.accent,
+                    ),
+                )
+            )
+        rail = ft.Stack(
+            rail_controls,
+            width=26,
+            height=row_height,
+            alignment=ft.Alignment.CENTER,
+        )
+        effort_items.append(
+            ft.PopupMenuItem(
+                height=row_height,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=0),
+                content=ft.Container(
+                    content=ft.Row(
+                        [
+                            ft.Text(
+                                label,
+                                size=12,
+                                color=label_color,
+                                weight=(
+                                    ft.FontWeight.W_600
+                                    if selected
+                                    else ft.FontWeight.NORMAL
+                                ),
+                            ),
+                            rail,
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    width=156,
+                    height=row_height,
+                    border_radius=8,
+                    bgcolor=palette.accent_soft if selected else None,
+                ),
+                on_click=lambda _e, v=value: on_effort(v),
+            )
+        )
+    effort_items.append(
+        ft.PopupMenuItem(
+            height=34,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=0),
+            disabled=True,
+            content=ft.Container(
+                content=ft.Row(
+                    [
+                        ft.Text(
+                            "REASONING EFFORT",
+                            size=9,
+                            color=palette.text_tertiary,
+                            weight=ft.FontWeight.W_600,
+                        ),
+                        ft.Text(
+                            effort.title(),
+                            size=11,
+                            color=palette.accent,
+                            weight=ft.FontWeight.W_600,
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                ),
+                width=156,
+                height=34,
+                border=ft.Border.only(
+                    top=ft.BorderSide(1, palette.border)
+                ),
+            ),
+        )
+    )
+    effort_control = ft.PopupMenuButton(
+        content=chip(
+            ft.Icons.PSYCHOLOGY,
+            effort.title(),
+            palette.text_tertiary,
+            tooltip=f"Reasoning effort: {effort.title()}",
+        ),
+        items=effort_items,
+        disabled=locked,
     )
     chips: list[ft.Control] = [
         ft.PopupMenuButton(
@@ -177,21 +355,8 @@ def ComposerView(
             items=agent_items,
             disabled=locked,
         ),
-        ft.PopupMenuButton(
-            content=chip(
-                ft.Icons.PSYCHOLOGY, effort.title(), palette.text_tertiary
-            ),
-            items=[
-                ft.PopupMenuItem(
-                    content=ft.Text(value.title(), size=12),
-                    checked=value == effort,
-                    on_click=lambda _e, v=value: on_effort(v),
-                )
-                for value in REASONING_EFFORT_CHOICES
-            ],
-            disabled=locked,
-        ),
-        model_chip,
+        effort_control,
+        web_chip,
     ]
     if on_mention is not None:
         chips.append(

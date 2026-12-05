@@ -16,6 +16,7 @@ from ...config import (
     REASONING_EFFORT_CHOICES,
     REASONING_EFFORT_DEFAULT,
     SUBAGENT_TIMEOUT_S,
+    WEB_SEARCH_DEFAULT_ENABLED,
     CoreConfig,
 )
 from ..agent import AgentProfile, ApprovalMode, copy_agent_profiles
@@ -45,6 +46,7 @@ from ..policy.tool_policy import (
     check_tool_exists,
     check_tool_paths,
     check_tool_permission,
+    check_web_enabled,
 )
 from ..prompts import COMPACTION_PROMPT, INIT_PROMPT, render_system_prompt
 from ..skills import SkillInfo, SkillMeta
@@ -68,6 +70,7 @@ class ChildSessionFactory(Protocol):
         parent_id: str | None = None,
         agents: dict[str, AgentProfile] | None = None,
         reasoning_effort: str = REASONING_EFFORT_DEFAULT,
+        web_search_enabled: bool = WEB_SEARCH_DEFAULT_ENABLED,
         session_id: str | None = None,
     ) -> SessionRuntime: ...
 
@@ -85,6 +88,8 @@ class SessionSnapshot:
     # Active shell backend and its confinement, e.g.
     # "seatbelt (writes: workspace, temp; sensitive reads/writes denied)".
     shell_backend: str
+    # Per-session opt-in; when false the web tools are hidden from model schemas.
+    web_search_enabled: bool = False
 
 
 class SessionRuntime:
@@ -102,6 +107,7 @@ class SessionRuntime:
         project_instructions: str,
         agents: dict[str, AgentProfile],
         reasoning_effort: str = REASONING_EFFORT_DEFAULT,
+        web_search_enabled: bool = WEB_SEARCH_DEFAULT_ENABLED,
         session_id: str | None = None,
         parent_id: str | None = None,
         subagent_profiles: dict[str, AgentProfile] | None = None,
@@ -121,6 +127,8 @@ class SessionRuntime:
         # Injected collaborators, assembled by the internal factory.
         self._llm_client = llm_client
         self._tool_manager = tool_manager
+        # Web search is opt-in per session; the pre_tool_use hook gates calls.
+        self._web_search_enabled = bool(web_search_enabled)
         self._input = input_interpreter
         self._skills = skills
         self._project_instructions = project_instructions
@@ -202,6 +210,7 @@ class SessionRuntime:
             tool_manager=self._tool_manager,
             approval=self._agent.approval,
             confirm=self._ui_bridge.on_confirm,
+            web_search_enabled=self._web_search_enabled,
         )
         return await run_turn(
             text,
@@ -250,6 +259,17 @@ class SessionRuntime:
             )
         self._reasoning_effort = effort
 
+    def set_web_search_enabled(self, enabled: bool) -> None:
+        """Enable/disable web tool calls for this session (opt-in).
+
+        The tools stay in the model schema; a pre_tool_use hook rejects calls
+        while disabled. Takes effect on the next tool call. Hosts should call
+        this only when idle.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        self._web_search_enabled = enabled
+
     def apply_config(self, core_config: CoreConfig) -> None:
         """Apply one core config snapshot; an identical config is a no-op."""
         if core_config == self._core_config:
@@ -291,6 +311,7 @@ class SessionRuntime:
             reasoning_effort=self._reasoning_effort,
             workspace=self._tool_manager.workspace,
             shell_backend=self._tool_manager.shell_backend_status,
+            web_search_enabled=self._web_search_enabled,
         )
 
     def context_usage(self) -> UsageSnapshot:
@@ -366,6 +387,7 @@ class SessionRuntime:
             f"cwd: {self._tool_manager.workspace}",
             f"os: {platform.system()}",
             f"approval_mode: {self._agent.approval.value}",
+            f"web_search: {'on' if self._web_search_enabled else 'off'}",
             f"shell_backend: {self._tool_manager.shell_backend_status}",
         ]
         if self._agent.description:
@@ -477,6 +499,7 @@ class SessionRuntime:
     def _register_hooks(self) -> None:
         """Register the built-in tool policy handlers."""
         self.hooks.on(PreToolUseEvent, check_tool_exists)
+        self.hooks.on(PreToolUseEvent, check_web_enabled)
         self.hooks.on(PreToolUseEvent, check_tool_paths)
         self.hooks.on(PreToolUseEvent, check_tool_permission)
 
@@ -502,6 +525,7 @@ class SessionRuntime:
             parent_id=self.session_id,
             agents={name: profile},
             reasoning_effort=self._reasoning_effort,
+            web_search_enabled=self._web_search_enabled,
         )
         child.bind_ui_bridge(silent_ui())
         await child.start()

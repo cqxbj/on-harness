@@ -1,10 +1,13 @@
 """Live status cluster for the composer's control row.
 
-The telemetry belongs to the input box, not the conversation stream: a quiet
-cluster after the chips, before Send. Detailed numbers live in its tooltip.
+Visible surface is the model name and the context percentage; the activity line
+and the detailed numbers live in the tooltip. The telemetry belongs to the
+input box, not the conversation stream.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import flet as ft
 
@@ -13,10 +16,6 @@ from on_core.session import UsageSnapshot
 from ..formatting import compact_tokens
 from ..state.ui_state import ActivitySnapshot
 from .theme import Palette
-
-
-def _dot(color: str) -> ft.Container:
-    return ft.Container(width=7, height=7, bgcolor=color, border_radius=4)
 
 
 def _clock(seconds: int | None) -> str:
@@ -42,18 +41,20 @@ def _ratio(usage: UsageSnapshot) -> float:
     return max(0.0, min(1.0, float(usage.get("ratio", 0.0))))
 
 
-def _meter_color(ratio: float, palette: Palette) -> str:
-    return (
-        palette.accent
-        if ratio < 0.75
-        else palette.yellow
-        if ratio < 0.9
-        else palette.red
-    )
+def _percent_color(ratio: float, palette: Palette) -> str:
+    if ratio >= 0.9:
+        return palette.red
+    if ratio >= 0.75:
+        return palette.yellow
+    return palette.text_secondary
 
 
 def _percent(ratio: float) -> str:
     return "<1%" if 0 < ratio < 0.01 else f"{ratio * 100:.0f}%"
+
+
+def _model_label(model: str) -> str:
+    return model if len(model) <= 28 else f"{model[:27]}…"
 
 
 def _details(
@@ -61,7 +62,8 @@ def _details(
     activity: ActivitySnapshot,
     shell_backend: str,
 ) -> str:
-    parts: list[str] = []
+    # The activity line is no longer visible, so the tooltip always carries it.
+    parts: list[str] = [_activity_text(activity)]
     if usage is not None:
         used = int(usage.get("context_tokens", 0))
         window = int(usage.get("window", 0))
@@ -102,65 +104,43 @@ def status_pill(
     usage: UsageSnapshot | None,
     activity: ActivitySnapshot,
     shell_backend: str,
-    compact: bool = False,
-) -> ft.Row:
-    """Compose the composer-row status cluster."""
-    status_color = (
-        (palette.yellow if activity.waiting else palette.green)
-        if activity.active
-        else palette.text_tertiary
-    )
-    # One hit target: a single pill with one tooltip. Per-child tooltips made
-    # the overlay flicker and stick while the pointer crossed between items.
+    model_name: str = "",
+    on_model: Callable[[], None] | None = None,
+) -> ft.Container:
+    """Compose the composer-row status cluster (model + context percent)."""
     details = _details(usage, activity, shell_backend) or None
-    controls: list[ft.Control] = [
-        _dot(status_color),
-        ft.Container(
-            content=ft.Text(
-                _activity_text(activity),
-                size=11,
-                color=(
-                    palette.text_secondary
-                    if activity.active
-                    else palette.text_tertiary
-                ),
-                max_lines=1,
-                overflow=ft.TextOverflow.ELLIPSIS,
-            ),
-            max_width=100 if compact else 190,
-        ),
-    ]
     if usage is not None:
         ratio = _ratio(usage)
-        if compact:
+        label = _percent(ratio)
+        color = _percent_color(ratio, palette)
+    else:
+        # No conversation yet: no percentage to show, but keep the hover target.
+        label = "—"
+        color = palette.text_tertiary
+
+    controls: list[ft.Control] = []
+    if model_name:
+        model_text = ft.Text(
+            _model_label(model_name),
+            size=11,
+            color=palette.text_tertiary,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        if on_model is not None:
             controls.append(
-                ft.Text(
-                    f"· {_percent(ratio)}",
-                    size=11,
-                    color=palette.text_tertiary,
+                ft.Container(
+                    content=model_text,
+                    tooltip="Model settings",
+                    on_click=lambda _e: on_model(),
+                    ink=True,
+                    border_radius=4,
                 )
             )
         else:
-            controls.extend(
-                [
-                    ft.Container(
-                        width=1, height=12, bgcolor=palette.border
-                    ),
-                    ft.ProgressBar(
-                        value=ratio,
-                        width=34,
-                        bar_height=4,
-                        color=_meter_color(ratio, palette),
-                        bgcolor=palette.surface_hover,
-                        border_radius=2,
-                    ),
-                    ft.Text(
-                        _percent(ratio),
-                        size=11,
-                        color=palette.text_secondary,
-                    ),
-                ]
-            )
+            controls.append(model_text)
+        controls.append(ft.Text("·", size=11, color=palette.text_tertiary))
+    controls.append(ft.Text(label, size=11, color=color))
 
     return ft.Container(
         content=ft.Row(

@@ -12,6 +12,10 @@ dependencies = [
     "openai==3.60.0",
     "flet[desktop]==1.1.4",
     "PyYAML==6.0.3",
+    "ddgs==9.16.1",
+    "httpx==0.29.0",
+    "trafilatura==2.4.0",
+    "PySocks==1.7.1",
 ]
 
 [project.scripts]
@@ -22,3 +26,8 @@ path = "on_core/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["on_core", "on_desktop"]
+
+[tool.flet.app]
+# Keep non-runtime trees out of the desktop bundle: other frontends, local
+# tests, and documentation/demo/bug-report trees.
+exclude = ["on_tui", "tests", "demo", "docs", "plan", "bugs"]

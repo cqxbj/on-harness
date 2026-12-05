@@ -20,6 +20,10 @@ class ToolSchedule(str, Enum):
 
     SERIAL = "serial"
     DEFERRED_BATCH = "deferred"
+    # Read-only calls that may run concurrently with each other. They execute
+    # in place (not deferred after serial tools) and their results are recorded
+    # in the model's emitted order. Only side-effect-free tools should use it.
+    PARALLEL = "parallel"
 
 
 @dataclass(frozen=True)

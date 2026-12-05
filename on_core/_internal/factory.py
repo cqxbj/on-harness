@@ -5,7 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import config as _config
-from ..config import DEFAULT_MAX_STEPS, REASONING_EFFORT_DEFAULT, SUBAGENT_MAX_PARALLEL, CoreConfig
+from ..config import (
+    DEFAULT_MAX_STEPS,
+    REASONING_EFFORT_DEFAULT,
+    SUBAGENT_MAX_PARALLEL,
+    WEB_SEARCH_DEFAULT_ENABLED,
+    CoreConfig,
+)
 from .agent import AgentProfile, default_agent_profiles, default_subagent_profiles
 from .input import InputInterpreter
 from .llm import build_llm_client
@@ -69,6 +75,7 @@ def assemble_session(
     parent_id: str | None = None,
     agents: dict[str, AgentProfile] | None = None,
     reasoning_effort: str = REASONING_EFFORT_DEFAULT,
+    web_search_enabled: bool = WEB_SEARCH_DEFAULT_ENABLED,
     session_id: str | None = None,
 ) -> SessionRuntime:
     """Build the core parts and inject them into a runtime.
@@ -107,6 +114,7 @@ def assemble_session(
         project_instructions=project_instructions,
         agents=DEFAULT_AGENT_PROFILES if agents is None else agents,
         reasoning_effort=reasoning_effort,
+        web_search_enabled=web_search_enabled,
         session_id=session_id,
         parent_id=parent_id,
         subagent_profiles=DEFAULT_SUBAGENT_PROFILES if parent_id is None else None,

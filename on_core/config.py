@@ -56,9 +56,16 @@ CONTEXT_STOP_PERCENT = 90
 
 DEFAULT_MAX_STEPS = 100
 SUBAGENT_MAX_PARALLEL = 3
+# Cap for ToolSchedule.PARALLEL (read-only) calls run concurrently in one reply.
+# Web requests are lighter than subagent sessions, but search backends rate-limit,
+# so bound the batch instead of fanning out without limit.
+PARALLEL_TOOL_MAX = 4
 # Wall-clock cap for one subagent run; a hung provider or runaway child fails
 # with a timeout report instead of blocking the parent turn indefinitely.
 SUBAGENT_TIMEOUT_S = 600
+# Web search is opt-in per session: new sessions start with web_search/web_fetch
+# hidden and the model sees `web_search: off` in <agent status>.
+WEB_SEARCH_DEFAULT_ENABLED = False
 
 # Shell backend selection. "require" (default) fails closed when no sandbox is
 # available; "auto" falls back to local execution with an explicit status;
